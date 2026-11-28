@@ -70,7 +70,7 @@ resolve_control_dir() {
     if command -v docker >/dev/null 2>&1 && docker volume inspect "$prod_state_volume" >/dev/null 2>&1; then
         local mp
         mp=$(docker volume inspect --format '{{.Mountpoint}}' "$prod_state_volume" 2>/dev/null || true)
-        if [[ -n $mp && -d $mp ]]; then
+        if [[ -n $mp && -d $mp && -f "$mp/config.json" ]]; then
             printf '%s/.moduledata/sandbox-control' "$mp"
             return 0
         fi

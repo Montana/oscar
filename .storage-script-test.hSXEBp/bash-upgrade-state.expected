@@ -1,0 +1,5 @@
+stop-gateway
+stop-oscar
+pg-upgrade-check
+config
+start

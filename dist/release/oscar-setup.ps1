@@ -564,7 +564,7 @@ function Assert-UpgradeSourceVersionSupported {
     $sourceVersion = Get-ConfiguredEnvValue 'OSCAR_VERSION'
     $targetVersion = Get-ReleaseVersion
     if ($sourceVersion -ceq 'local' -and $targetVersion -ceq 'local') { return }
-    if ($sourceVersion -cmatch '^([0-9]+)\.([0-9]+)\.([0-9]+)$' -and [int]$Matches[1] -ge 4) { return }
+    if ($sourceVersion -cmatch '^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-[0-9A-Za-z.-]+)?$' -and [int]$Matches[1] -ge 4) { return }
     $found = if ($sourceVersion) { $sourceVersion } else { 'missing' }
     throw "In-place upgrades to OSCAR $targetVersion require an existing OSCAR 4.0.0 or newer deployment (found $found). Pre-4.0 pilot installations must perform a fresh OSCAR 4.0.0 install ('oscar.bat init'); all future 4.x and 5.x upgrades are supported in place."
 }
@@ -724,6 +724,14 @@ function Initialize-FreshDeploymentVolumes {
     if ((Get-InitReceiptValue 'deployment_id') -cne $deploymentId) { throw 'The OSCAR initialization receipt does not match .env.' }
     $receiptState = Get-InitReceiptValue 'state'
     if ($receiptState -notin @('INITIALIZING', 'COMPLETE')) { throw 'The OSCAR initialization receipt state is invalid.' }
+    if ($receiptState -ceq 'INITIALIZING' -and (Get-Command Stop-ScheduledTask -ErrorAction SilentlyContinue)) {
+        # Stop any lingering host bridge tasks from a prior installation before
+        # creating fresh oscar_oscar_state so background pollers cannot touch the
+        # brand-new volume before Docker's first-mount UID 10001 copy-up.
+        foreach ($taskName in @('OSCAR-SandboxAgent', 'OSCAR-UpdateAgent', 'OSCAR-ContinualBackup', 'OSCAR-UsbBackupAgent')) {
+            try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
+        }
+    }
     foreach ($volume in @('oscar_oscar_state', 'oscar_postgres_data')) {
         if (-not (Invoke-ExternalProbe { docker volume inspect $volume })) {
             if ($receiptState -cne 'INITIALIZING') { throw "Initialized OSCAR volume is missing: $volume. Refusing to replace it silently." }

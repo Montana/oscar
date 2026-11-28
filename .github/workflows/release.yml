@@ -6,7 +6,7 @@ on:
       - 'v*'
 
 env:
-  RELEASE_VERSION: '4.0.0'
+  RELEASE_VERSION: '4.0.0-dev.1'
   RELEASE_CODENAME: ''
   JAVA_VERSION: '25'
   NODE_VERSION: '22'
@@ -24,17 +24,25 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Ensure tag is on main branch
+      - name: Extract tag version and release channel
+        id: tag
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          if [[ "$ver" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ensure stable release tag is on main branch
+        if: steps.tag.outputs.is_prerelease != 'true'
         run: |
           git fetch origin main
           if ! git merge-base --is-ancestor ${{ github.sha }} origin/main; then
-            echo "::error::Tag ${{ github.ref_name }} is not on the main branch. Tags must be created on main."
+            echo "::error::Stable tag ${{ github.ref_name }} is not on the main branch. Stable tags must be created on main."
             exit 1
           fi
-
-      - name: Extract tag version
-        id: tag
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Check build.gradle version matches tag
         run: |
@@ -834,13 +842,27 @@ jobs:
           } > "${DIST_DIR}/OSCAR-${RELEASE_VERSION}-SHA256SUMS.txt"
           cat "${DIST_DIR}/OSCAR-${RELEASE_VERSION}-SHA256SUMS.txt"
 
+      - name: Detect pre-release channel for GitHub Release publishing
+        id: release_channel
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          if [[ "$ver" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            echo "title_suffix= (Dev Pre-release)" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "make_latest=true" >> "$GITHUB_OUTPUT"
+            echo "title_suffix=" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
-          name: ${{ env.RELEASE_CODENAME != '' && format('Release {0} ({1})', github.ref_name, env.RELEASE_CODENAME) || format('Release {0}', github.ref_name) }}
-          prerelease: false
-          make_latest: true
+          name: ${{ env.RELEASE_CODENAME != '' && format('Release {0} ({1}){2}', github.ref_name, env.RELEASE_CODENAME, steps.release_channel.outputs.title_suffix) || format('Release {0}{1}', github.ref_name, steps.release_channel.outputs.title_suffix) }}
+          prerelease: ${{ steps.release_channel.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.release_channel.outputs.make_latest }}
           body_path: ${{ runner.temp }}/release-notes.md
           generate_release_notes: false
           files: |

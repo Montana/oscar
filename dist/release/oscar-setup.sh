@@ -498,7 +498,7 @@ assert_upgrade_source_version_supported() {
     if [[ $source_version == local && $target_version == local ]]; then
         return 0
     fi
-    if [[ $source_version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    if [[ $source_version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
         major=$((10#${BASH_REMATCH[1]}))
         if ((major >= 4)); then
             return 0
@@ -667,6 +667,17 @@ ensure_fresh_init_volumes() {
     [[ $receipt_id == "$deployment_id" ]] || fail 'The OSCAR initialization receipt does not match .env.'
     [[ $receipt_state == INITIALIZING || $receipt_state == COMPLETE ]] ||
         fail 'The OSCAR initialization receipt state is invalid.'
+    if [[ $receipt_state == INITIALIZING && $(id -u) -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
+        # Stop any lingering host bridge timers from a prior installation before
+        # creating fresh oscar_oscar_state so background pollers cannot create
+        # root-owned .moduledata paths before Docker's first-mount UID 10001 copy-up.
+        systemctl --no-ask-password stop \
+            oscar-sandbox-agent.timer oscar-sandbox-agent.service \
+            oscar-update-agent.timer oscar-update-agent.service \
+            oscar-usb-backup-status.timer oscar-usb-backup-status.service \
+            oscar-usb-backup-agent.service \
+            oscar-continual-backup.timer oscar-continual-backup.service >/dev/null 2>&1 || true
+    fi
     for volume in oscar_oscar_state oscar_postgres_data; do
         if ! docker volume inspect "$volume" >/dev/null 2>&1; then
             [[ $receipt_state == INITIALIZING ]] ||

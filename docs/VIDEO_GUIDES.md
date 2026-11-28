@@ -1,6 +1,6 @@
-# OSCAR 4.0.0 How-To Video Guides
+# OSCAR 4.0.0-dev.1 How-To Video Guides
 
-Concise, single-task `1920x1080` workflow screen recordings for **OSCAR 4.0.0**, published in [`ORNL/oscar-video-guides`](https://github.com/ORNL/oscar-video-guides) and mounted as a Git submodule at `docs/video-guides` in source checkouts (`git submodule update --init docs/video-guides`).
+Concise, single-task `1920x1080` workflow screen recordings for **OSCAR 4.0.0-dev.1**, published in [`ORNL/oscar-video-guides`](https://github.com/ORNL/oscar-video-guides) and mounted as a Git submodule at `docs/video-guides` in source checkouts (`git submodule update --init docs/video-guides`).
 
 Every module starts immediately at `00:00` with the workflow action, runs under 2 minutes, includes embedded MP4 `mov_text` soft subtitles plus standalone WebVTT (`.vtt`) and SubRip (`.srt`) caption tracks, and pairs with a 3-to-4-step sequential reference block below.
 
@@ -16,7 +16,7 @@ Every module starts immediately at `00:00` with the workflow action, runs under 
 
 > **Interactive HTML5 Player & In-App Contextual Video Assistance:**
 > - **Source checkouts:** With submodules initialized, open `docs/video-guides/index.html` in any browser to watch all 33 modules with synchronized closed captions enabled by default.
-> - **Running OSCAR 4.0.0 deployments (offline-ready):** All 33 MP4 recordings and 4-language (`en`, `es`, `fr`, `el`) WebVTT/SRT captions (`264` subtitle tracks) are bundled directly in the OSCAR web root (`osh-node-oscar/web/video-guides/`) and served over TLS with HTTP byte-range streaming, automatic locale subtitle track selection, and zero idle network load:
+> - **Running OSCAR 4.0.0-dev.1 deployments (offline-ready):** All 33 MP4 recordings and 4-language (`en`, `es`, `fr`, `el`) WebVTT/SRT captions (`264` subtitle tracks) are bundled directly in the OSCAR web root (`osh-node-oscar/web/video-guides/`) and served over TLS with HTTP byte-range streaming, automatic locale subtitle track selection, and zero idle network load:
 >   - **OSCAR Viewer (`Guided Walkthrough` & `?` Help Dialog):** Click `Guided Walkthrough` or `?` on any console page to watch route-matched workflow videos inline with closed captions, trigger per-card/per-glossary video walkthroughs, or open the full local catalog at `/video-guides/index.html`.
 >   - **SensorHub Admin (`/sensorhub/admin`):** Open any supported module's **README** tab (`OSCAR Service`, `Lane Sensor System`, `Rapiscan RPM`, `FFmpeg Video`, or `Durable Daily File Journal`) and expand the collapsed `Video guide (#XX)` disclosures on demand.
 
@@ -67,7 +67,7 @@ Extract a clean OSCAR release archive, initialize administrator credentials and 
 
 - **Video:** [Watch `01-deployment-init-and-credentials.mp4` (28.5s, 587.7 KiB)](https://github.com/ORNL/oscar-video-guides/blob/main/videos/01-deployment-init-and-credentials.mp4) · [WebVTT Captions](https://github.com/ORNL/oscar-video-guides/blob/main/captions/01-deployment-init-and-credentials.vtt) · [SRT Captions](https://github.com/ORNL/oscar-video-guides/blob/main/captions/01-deployment-init-and-credentials.srt)
 
-1. Extract `oscar-4.0.0.zip` into a clean release directory on Ubuntu Server 24.04 or Windows 11 and change into `oscar-4.0.0/`.
+1. Extract `oscar-4.0.0-dev.1.zip` into a clean release directory on Ubuntu Server 24.04 or Windows 11 and change into `oscar-4.0.0-dev.1/`.
 2. Run `sudo bash oscar.sh init` (or `.\oscar.bat init` on Windows 11) and supply the deployment hostname, IANA timezone, and administrator password (`>= 14` characters).
 3. Allow `init` to generate deployment-bound PostgreSQL secrets, TLS gateway certificates, and external `oscar_oscar_state` / `oscar_postgres_data` volumes.
 4. Run `sudo bash oscar.sh status` (or `.\oscar.bat status`) to confirm `oscar-gateway`, `oscar`, and `oscar-postgis` report `running (healthy)`.
@@ -80,7 +80,7 @@ Verify a pre-upgrade snapshot, copy only .env, secrets/, and tls/ into a newly e
 - **Video:** [Watch `02-clean-directory-upgrade.mp4` (29.5s, 519.6 KiB)](https://github.com/ORNL/oscar-video-guides/blob/main/videos/02-clean-directory-upgrade.mp4) · [WebVTT Captions](https://github.com/ORNL/oscar-video-guides/blob/main/captions/02-clean-directory-upgrade.vtt) · [SRT Captions](https://github.com/ORNL/oscar-video-guides/blob/main/captions/02-clean-directory-upgrade.srt)
 
 1. When `single` backup mode is enabled, run `sudo bash oscar.sh backup` and `sudo bash oscar.sh backup-verify` from the active release directory before upgrading.
-2. Extract the target `oscar-4.0.0.zip` archive into a separate sibling directory — never unzip over an existing release directory.
+2. Extract the target `oscar-4.0.0-dev.1.zip` archive into a separate sibling directory — never unzip over an existing release directory.
 3. Copy only `.env`, `secrets/`, and `tls/` into the newly extracted directory (in-place upgrades require an existing `4.0.0+` deployment; pre-4.0 pilot sites perform a clean `oscar init`).
 4. Run `sudo bash oscar.sh upgrade` (or `.\oscar.bat upgrade`) and confirm all containers return `healthy` with preserved named volumes and archive roots.
 
@@ -269,7 +269,7 @@ Open Help (?) to browse the localized Operator Quick Guide & Glossary, export th
 
 - **Video:** [Watch `18-operator-help-and-support-bundle.mp4` (37.5s, 3333.3 KiB)](https://github.com/ORNL/oscar-video-guides/blob/main/videos/18-operator-help-and-support-bundle.mp4) · [WebVTT Captions](https://github.com/ORNL/oscar-video-guides/blob/main/captions/18-operator-help-and-support-bundle.vtt) · [SRT Captions](https://github.com/ORNL/oscar-video-guides/blob/main/captions/18-operator-help-and-support-bundle.srt)
 
-1. Click the **Help (`?`)** button in the OSCAR Viewer top navigation bar to open the localized **OSCAR 4.0.0 Operator Quick Guide & Glossary** (`en`, `es`, `fr`, `el`).
+1. Click the **Help (`?`)** button in the OSCAR Viewer top navigation bar to open the localized **OSCAR 4.0.0-dev.1 Operator Quick Guide & Glossary** (`en`, `es`, `fr`, `el`).
 2. Open **Manual & Video Guides** and click **Export Support Bundle** to merge the 400-event browser Flight Recorder (`client/client-diagnostics.json`) with rolling server logs (`backend/oscar.log`) into `oscar-support-<UTC>.zip` (automatically falling back to `oscar-client-support-<UTC>.zip` if the server is offline).
 3. When containers are stopped or unreachable over HTTPS, run `sudo bash oscar.sh support-bundle` (Ubuntu) or `.\oscar.bat support-bundle` (Windows) on the host to capture `oscar-host-support-<UTC>.zip`.
 4. Inspect `summary.json`, `client/client-diagnostics.json`, and `redaction-report.json` to review recent errors and confirm automatic `[REDACTED]` credential scrubbing.

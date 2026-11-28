@@ -66,6 +66,17 @@ mkdir -p "$serve_fail_dir"
 fail_sha=$(sha256sum "$serve_fail_dir/oscar-4.0.2.zip" | awk '{print $1}')
 printf '%s *oscar-4.0.2.zip\n' "$fail_sha" >"$serve_fail_dir/oscar-4.0.2.zip.sha256"
 
+# Also build a Dev pre-release v4.1.0-dev.1 zip to prove opt-in dev channel discovery & isolation from Latest
+dev_stage="$tmp_root/pkg-dev/oscar-4.1.0-dev.1"
+mkdir -p "$dev_stage"
+cp -rf "$pkg_stage/"* "$pkg_stage/.env.example" "$dev_stage/"
+sed -i.bak 's/4\.0\.1/4.1.0-dev.1/g' "$dev_stage/.env.example" "$dev_stage/compose.yaml" && rm -f "$dev_stage"/*.bak
+serve_dev_dir="$tmp_root/http/ORNL/oscar/releases/download/v4.1.0-dev.1"
+mkdir -p "$serve_dev_dir"
+(cd "$tmp_root/pkg-dev" && zip -qr "$serve_dev_dir/oscar-4.1.0-dev.1.zip" oscar-4.1.0-dev.1)
+dev_sha=$(sha256sum "$serve_dev_dir/oscar-4.1.0-dev.1.zip" | awk '{print $1}')
+printf '%s *oscar-4.1.0-dev.1.zip\n' "$dev_sha" >"$serve_dev_dir/oscar-4.1.0-dev.1.zip.sha256"
+
 port_file="$tmp_root/port.txt"
 python3 - "$tmp_root/http" "$port_file" <<'PY' &
 import http.server, os, socketserver, sys
@@ -84,6 +95,21 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/ORNL/oscar/releases/tag/v4.0.1")
             self.end_headers()
+            return
+        if self.path == "/ORNL/oscar/releases.atom":
+            base = f"http://127.0.0.1:{self.server.server_address[1]}/ORNL/oscar"
+            atom = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<feed xmlns="http://www.w3.org/2005/Atom">'
+                f'<entry><link href="{base}/releases/tag/v4.1.0-dev.1"/><title>v4.1.0-dev.1 (Dev)</title></entry>'
+                f'<entry><link href="{base}/releases/tag/v4.0.1"/><title>v4.0.1</title></entry>'
+                '</feed>'
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/atom+xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(atom)))
+            self.end_headers()
+            self.wfile.write(atom)
             return
         super().do_GET()
 
@@ -126,13 +152,28 @@ export OSCAR_UPDATE_FORCE_BRIDGE_ACTIVE=1
 export OSCAR_UPDATE_DRY_RUN_UPGRADE=1
 export OSCAR_UPDATE_MIN_DISK_GIB=1
 
-# 2. Verify anonymous zero-login check --json
+# 2. Verify anonymous zero-login check --json (default stable channel MUST return 4.0.1, NOT 4.1.0-dev.1)
 check_out=$(bash "$active_dir/oscar-update.sh" check --json)
 [[ $check_out == *'"currentVersion":"4.0.0"'* ]] || { echo "Bad currentVersion: $check_out" >&2; exit 1; }
+[[ $check_out == *'"channel":"stable"'* ]] || { echo "Bad channel: $check_out" >&2; exit 1; }
+[[ $check_out == *'"isPrerelease":false'* ]] || { echo "Expected isPrerelease=false: $check_out" >&2; exit 1; }
 [[ $check_out == *'"latestVersion":"4.0.1"'* ]] || { echo "Bad latestVersion: $check_out" >&2; exit 1; }
 [[ $check_out == *'"updateAvailable":true'* ]] || { echo "Expected updateAvailable=true: $check_out" >&2; exit 1; }
 [[ $check_out == *'"requiresGitHubLogin":false'* ]] || { echo "Expected requiresGitHubLogin=false: $check_out" >&2; exit 1; }
 [[ $check_out == *"\"expectedSha256\":\"${good_sha}\""* ]] || { echo "Bad expectedSha256: $check_out" >&2; exit 1; }
+
+# 2a. Verify opt-in --channel dev discovers 4.1.0-dev.1 and persisted channel command toggles cleanly
+dev_out=$(bash "$active_dir/oscar-update.sh" check --channel dev --json)
+[[ $dev_out == *'"channel":"dev"'* ]] || { echo "Bad dev channel: $dev_out" >&2; exit 1; }
+[[ $dev_out == *'"isPrerelease":true'* ]] || { echo "Expected isPrerelease=true: $dev_out" >&2; exit 1; }
+[[ $dev_out == *'"latestVersion":"4.1.0-dev.1"'* ]] || { echo "Bad dev latestVersion: $dev_out" >&2; exit 1; }
+[[ $dev_out == *"\"expectedSha256\":\"${dev_sha}\""* ]] || { echo "Bad dev expectedSha256: $dev_out" >&2; exit 1; }
+bash "$active_dir/oscar-update.sh" channel dev >/dev/null
+[[ $(bash "$active_dir/oscar-update.sh" channel) == "dev" ]]
+persisted_dev=$(bash "$active_dir/oscar-update.sh" check --json)
+[[ $persisted_dev == *'"latestVersion":"4.1.0-dev.1"'* ]] || { echo "Persisted dev channel check failed: $persisted_dev" >&2; exit 1; }
+bash "$active_dir/oscar-update.sh" channel stable >/dev/null
+[[ $(bash "$active_dir/oscar-update.sh" channel) == "stable" ]]
 
 # 2b. Verify pre-4.0 target version is rejected by the >= 4.0.0 floor
 cat >"$ctrl_dir/request.json" <<'EOF'

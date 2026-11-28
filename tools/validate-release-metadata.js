@@ -38,7 +38,7 @@ function requireMatch(relativePath, pattern, expected, description) {
 }
 
 function requireOnlyOscarVersion(relativePath) {
-    const matches = [...read(relativePath).matchAll(/\bOSCAR (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g)];
+    const matches = [...read(relativePath).matchAll(/\bOSCAR (\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/g)];
     if (matches.length === 0) {
         throw new Error(`${relativePath}: expected at least one OSCAR release label.`);
     }

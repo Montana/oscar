@@ -1,0 +1,3 @@
+stop-gateway
+stop-oscar
+pg-upgrade-failed
