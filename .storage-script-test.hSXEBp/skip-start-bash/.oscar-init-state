@@ -1,4 +1,0 @@
-format=oscar-init-state
-version=1
-deployment_id=12345678-1234-4234-8234-123456789abc
-state=INITIALIZING

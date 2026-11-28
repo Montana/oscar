@@ -1,1 +1,0 @@
-/home/tyrone/Downloads/oscar3.92/oscar-work/.storage-script-test.hSXEBp/release-physical/oscar-storage.sh

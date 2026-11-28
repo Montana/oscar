@@ -83,5 +83,5 @@ Administrators can configure and control per-lane `WebRelay-Quad` hardware from 
 
 - [Status of Health Guide](STATUS_OF_HEALTH.md)
 - [EML Integration & Custom Alarm Assessment Guide](EML_INTEGRATION.md)
-- [Hands-On Training Sandbox & Guided Walkthrough Guide (`Lab 3.5`)](TRAINING_SANDBOX_GUIDE.md)
+- [Hands-On Training Sandbox & Guided Walkthrough Guide (`Lab 3.6`)](TRAINING_SANDBOX_GUIDE.md)
 - [How-To Video Guides (`#29`)](VIDEO_GUIDES.md)

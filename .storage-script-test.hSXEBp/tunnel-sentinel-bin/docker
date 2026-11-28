@@ -1,3 +1,0 @@
-#!/usr/bin/env bash
-printf 'invoked %s\n' "$*" >>"/home/tyrone/Downloads/oscar3.92/oscar-work/.storage-script-test.hSXEBp/tunnel-sentinel-docker.log"
-exit 99
