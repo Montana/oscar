@@ -161,13 +161,16 @@ const expectedArchiveOutputs = [
     'gammaCounts', 'gammaThreshold', 'neutronCounts', 'setupGamma', 'setupNeutron',
     'speed', 'backgroundReport', 'foregroundReport', 'status',
     'emlContextual', 'emlScanContextual', 'emlAnalysis',
-    'dailyFile', 'connectionStatus', 'occupancyStatus', 'tamper',
+    'connectionStatus', 'occupancyStatus', 'tamper',
     'occupancy', 'adjudication', 'report', 'siteStatistics', 'nationalSummary',
     'vehicleOcr', 'location', 'alarm',
     'KromekDetectorRadiometricsV1Report', 'KromekSerialRadiometricStatusReport',
 ];
 if (JSON.stringify(archive?.outputNames) !== JSON.stringify(expectedArchiveOutputs)) {
-    throw new Error('dist/config/standard/config.json: expected the approved twenty-six-output immutable archive allowlist.');
+    throw new Error('dist/config/standard/config.json: expected the approved twenty-five-output immutable archive allowlist.');
+}
+if (JSON.stringify(archive?.liveOnlyOutputNames) !== JSON.stringify(['dailyFile'])) {
+    throw new Error('dist/config/standard/config.json: expected liveOnlyOutputNames to route dailyFile as live-only.');
 }
 requireMatch('dist/release/.env.example', /^OSCAR_VERSION=(.+)$/m, version, 'OSCAR_VERSION');
 requireMatch(

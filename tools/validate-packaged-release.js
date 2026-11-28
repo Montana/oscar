@@ -257,11 +257,12 @@ if (offline) {
             'gammaCounts', 'gammaThreshold', 'neutronCounts', 'setupGamma', 'setupNeutron',
             'speed', 'backgroundReport', 'foregroundReport', 'status',
             'emlContextual', 'emlScanContextual', 'emlAnalysis',
-            'dailyFile', 'connectionStatus', 'occupancyStatus', 'tamper',
+            'connectionStatus', 'occupancyStatus', 'tamper',
             'occupancy', 'adjudication', 'report', 'siteStatistics', 'nationalSummary',
             'vehicleOcr', 'location', 'alarm',
             'KromekDetectorRadiometricsV1Report', 'KromekSerialRadiometricStatusReport',
         ];
+        const expectedLiveOnlyOutputs = ['dailyFile'];
         const videoRetentionConfig = oscarServiceConfig?.videoRetentionConfig;
         const dailyJournalConfig = modules.find(module =>
             module?.objClass === 'com.botts.impl.service.dailyfile.DailyFileJournalServiceConfig');
@@ -340,7 +341,10 @@ if (offline) {
             fail('the standard daily journal must retain sealed sources for 30 days and use exact replay without requiring managed backup');
         }
         if (JSON.stringify(archiveConfig?.outputNames) !== JSON.stringify(expectedArchiveOutputs)) {
-            fail('the standard cold tier must remain limited to the twenty-six approved immutable output names');
+            fail('the standard cold tier must remain limited to the twenty-five approved immutable output names');
+        }
+        if (JSON.stringify(archiveConfig?.liveOnlyOutputNames) !== JSON.stringify(expectedLiveOnlyOutputs)) {
+            fail('the standard profile must configure liveOnlyOutputNames=[\"dailyFile\"]');
         }
     }
 }

@@ -331,7 +331,6 @@
           "emlContextual",
           "emlScanContextual",
           "emlAnalysis",
-          "dailyFile",
           "connectionStatus",
           "occupancyStatus",
           "tamper",
@@ -345,6 +344,9 @@
           "alarm",
           "KromekDetectorRadiometricsV1Report",
           "KromekSerialRadiometricStatusReport"
+        ],
+        "liveOnlyOutputNames": [
+          "dailyFile"
         ]
       },
       "id": "bfbd6d58-1a4a-40b4-999d-381a1489cbb5",
