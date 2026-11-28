@@ -101,7 +101,7 @@ jobs:
     services:
       postgis:
         # Keep the release gate on the exact base image shipped by the release.
-        image: postgis/postgis:16-3.5@sha256:19b6ffa248d2f864d29d6c338459f02d63c0d7ce341fa86b3bcba8484a130bff
+        image: postgis/postgis:19-3.7@sha256:fb3b0686833282d392a6af200c6c5234ed2d671ef372fa245106ec39b5c95945
         env:
           POSTGRES_DB: gis
           POSTGRES_USER: postgres
@@ -195,6 +195,9 @@ jobs:
 
       - name: Run destructive disposable restore drill
         run: ./tools/test-postgres-restore.sh
+
+      - name: Run PostgreSQL 16 -> 19 rollback-safe major-upgrade drill
+        run: ./tools/test-postgres-major-upgrade.sh
 
   platform-acceptance:
     name: Manual Platform Acceptance
@@ -450,6 +453,7 @@ jobs:
             postgis/archive-wal.sh \
             postgis/merge-wal-restore.sh \
             postgis/prepare-restore.sh \
+            postgis/upgrade-pg-cluster.sh \
             documentation/operator-manual/README.md \
             documentation/operator-manual/README_es.md \
             documentation/operator-manual/README_fr.md \
@@ -623,6 +627,7 @@ jobs:
               postgis/archive-wal.sh
               postgis/merge-wal-restore.sh
               postgis/prepare-restore.sh
+              postgis/upgrade-pg-cluster.sh
               postgis/init-app-role.sh
               postgis/init-extensions.sql
               ubuntu/create-autoinstall-usb.bat

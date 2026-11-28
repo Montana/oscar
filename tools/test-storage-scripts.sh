@@ -910,6 +910,7 @@ OSCAR_STORAGE_TEST_MODE=1 bash -c '
     storage_script=$1; actions=$2
     set -- help; source "$storage_script" >/dev/null
     oscar_image() { printf "%s" oscar:test; }
+    upgrade_postgres_major_if_needed() { printf "pg-upgrade-check\n" >>"$actions"; }
     docker() { printf "legacy-cleanup\n" >>"$actions"; }
     compose() {
         case "$1 ${2:-}" in
@@ -929,7 +930,7 @@ OSCAR_STORAGE_TEST_MODE=1 bash -c '
     }
     upgrade_persistent_state >/dev/null
 ' _ "$shell_script" "$bash_upgrade_actions"
-printf 'stop-gateway\nstop-oscar\nlegacy-cleanup\nmigrate\nconfig\nstart\n' >"$test_root/bash-upgrade-state.expected"
+printf 'stop-gateway\nstop-oscar\nlegacy-cleanup\nmigrate\npg-upgrade-check\nconfig\nstart\n' >"$test_root/bash-upgrade-state.expected"
 cmp -s "$test_root/bash-upgrade-state.expected" "$bash_upgrade_actions" || {
     printf 'Bash locked upgrade transition ordering is incorrect.\n' >&2
     exit 1
@@ -939,6 +940,7 @@ if OSCAR_STORAGE_TEST_MODE=1 bash -c '
     storage_script=$1; actions=$2
     set -- help; source "$storage_script" >/dev/null
     oscar_image() { printf "%s" oscar:test; }
+    upgrade_postgres_major_if_needed() { printf "pg-upgrade-check\n" >>"$actions"; }
     docker() { printf "legacy-cleanup\n" >>"$actions"; }
     compose() {
         case "$1 ${2:-}" in
@@ -1964,7 +1966,7 @@ release_config_files=(
     .dockerignore .env.example DEPLOYMENT.md QUICKSTART.md compose.yaml
     docker/gateway/default.conf docker/oscar/archive-object-helper.sh docker/oscar/atomic-publish.c docker/oscar/Dockerfile docker/oscar/entrypoint.sh
     oscar-setup.ps1 oscar-setup.sh oscar-storage.ps1 oscar-storage.sh oscar.bat oscar.sh
-    postgis/Dockerfile postgis/archive-wal.sh postgis/merge-wal-restore.sh postgis/prepare-restore.sh postgis/init-app-role.sh postgis/init-extensions.sql validate-storage-archive.sh
+    postgis/Dockerfile postgis/archive-wal.sh postgis/merge-wal-restore.sh postgis/prepare-restore.sh postgis/upgrade-pg-cluster.sh postgis/init-app-role.sh postgis/init-extensions.sql validate-storage-archive.sh
 )
 tar -C "$repo_root/dist/release" -czf "$test_root/release-config-good.tar.gz" "${release_config_files[@]}"
 sh "$archive_validator" release-config "$test_root/release-config-good.tar.gz"
@@ -4939,5 +4941,44 @@ grep -Fq 'eclipse-temurin:25.0.5.1_2-jre-resolute@sha256:' "$repo_root/dist/rele
     printf 'Expected Ubuntu 26.04 Resolute Temurin 25 runtime base in oscar Dockerfile.\n' >&2
     exit 1
 }
+
+# Verify PostgreSQL 19 + PostGIS 3.7 image pin, PGDATA ownership preservation, retired tiger removal,
+# anonymous-volume tmpfs guard, and rollback-safe major-upgrade contract (idempotent no-op + fail-closed downgrade).
+grep -Fq 'FROM postgis/postgis:19-3.7@sha256:' "$repo_root/dist/release/postgis/Dockerfile" || {
+    printf 'Expected postgis/postgis:19-3.7 digest pin in dist/release/postgis/Dockerfile.\n' >&2
+    exit 1
+}
+grep -Fq 'ENV PGDATA=/var/lib/postgresql/data' "$repo_root/dist/release/postgis/Dockerfile" || {
+    printf 'Expected explicit PGDATA=/var/lib/postgresql/data in dist/release/postgis/Dockerfile.\n' >&2
+    exit 1
+}
+grep -Fq '/usr/local/bin/oscar-upgrade-pg-cluster' "$repo_root/dist/release/postgis/Dockerfile" || {
+    printf 'Expected /usr/local/bin/oscar-upgrade-pg-cluster helper in dist/release/postgis/Dockerfile.\n' >&2
+    exit 1
+}
+if grep -Fq 'postgis_tiger_geocoder' "$repo_root/dist/release/postgis/init-extensions.sql"; then
+    printf 'Retired postgis_tiger_geocoder must not appear in dist/release/postgis/init-extensions.sql.\n' >&2
+    exit 1
+fi
+grep -Fq '/var/lib/postgresql:rw,noexec,nosuid,nodev,size=1m,mode=0755,uid=999,gid=999' "$repo_root/dist/release/compose.yaml" || {
+    printf 'Expected /var/lib/postgresql tmpfs guard in dist/release/compose.yaml to prevent anonymous PG 18+/19+ volumes.\n' >&2
+    exit 1
+}
+(
+    export OSCAR_STORAGE_TEST_MODE=1
+    # shellcheck source=../dist/release/oscar-storage.sh
+    source "$repo_root/dist/release/oscar-storage.sh" >/dev/null
+    postgres_image() { printf 'oscar-postgis:test'; }
+    require_local_image() { return 0; }
+    postgres_image_major_version() { printf '19'; }
+    postgres_volume_major_version() { printf '19'; }
+    upgrade_postgres_major_if_needed >/dev/null
+    [[ -z $pg_upgrade_backup_volume ]]
+    postgres_volume_major_version() { printf '20'; }
+    if ( upgrade_postgres_major_if_needed >/dev/null 2>&1 ); then
+        printf 'Expected upgrade_postgres_major_if_needed to fail closed on downgrade (20 -> 19).\n' >&2
+        exit 1
+    fi
+)
 
 printf 'OSCAR storage script safety tests passed.\n'

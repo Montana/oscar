@@ -92,7 +92,7 @@ const expected = [
     'ubuntu/autoinstall/user-data.yaml', 'ubuntu/autoinstall/meta-data',
     'ubuntu/netplan/01-single-nic-static.yaml.example',
     'ubuntu/netplan/02-dual-nic-operator-and-sensor-vlan.yaml.example',
-    'postgis/archive-wal.sh', 'postgis/merge-wal-restore.sh', 'postgis/prepare-restore.sh',
+    'postgis/archive-wal.sh', 'postgis/merge-wal-restore.sh', 'postgis/prepare-restore.sh', 'postgis/upgrade-pg-cluster.sh',
     'docker/oscar/Dockerfile', 'docker/oscar/entrypoint.sh',
     'docker/oscar/archive-object-helper.sh',
     'docker/oscar/atomic-publish.c',

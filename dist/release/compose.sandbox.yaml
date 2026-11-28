@@ -133,6 +133,7 @@ services:
     tmpfs:
       - /tmp
       - /var/run/postgresql
+      - /var/lib/postgresql:rw,noexec,nosuid,nodev,size=1m,mode=0755,uid=999,gid=999
     cap_drop:
       - ALL
     security_opt:

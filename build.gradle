@@ -305,6 +305,7 @@ distributions{
                 include 'postgis/archive-wal.sh'
                 include 'postgis/merge-wal-restore.sh'
                 include 'postgis/prepare-restore.sh'
+                include 'postgis/upgrade-pg-cluster.sh'
                 include 'postgis/init-app-role.sh'
                 include 'postgis/init-extensions.sql'
                 include 'ubuntu/README.md'

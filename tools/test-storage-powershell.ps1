@@ -378,7 +378,7 @@ try {
     foreach ($astFixture in @(
         @{ Path = $setupScript; ExpectedShellRuns = 3 },
         @{ Path = $hostPrepScript; ExpectedShellRuns = 0 },
-        @{ Path = $storageScript; ExpectedShellRuns = 19 })) {
+        @{ Path = $storageScript; ExpectedShellRuns = 25 })) {
         $tokens = $null
         $parseErrors = $null
         $ast = [Management.Automation.Language.Parser]::ParseFile($astFixture.Path, [ref]$tokens, [ref]$parseErrors)
@@ -443,8 +443,12 @@ try {
                 default { throw "Unexpected Windows upgrade Compose action: $joined" }
             }
         }
+        function Invoke-PostgresMajorUpgradeIfNeeded {
+            [void]$actions.Add('pg-upgrade-check')
+            return $null
+        }
         Invoke-UpgradePersistentState | Out-Null
-        Assert-True (($actions -join '|') -ceq 'stop-gateway|stop-oscar|legacy-cleanup|migrate|config|start') `
+        Assert-True (($actions -join '|') -ceq 'stop-gateway|stop-oscar|legacy-cleanup|migrate|pg-upgrade-check|config|start') `
             'Windows locked upgrade transition ordering is incorrect.'
     }
     & {
@@ -1810,6 +1814,30 @@ public static class OscarLongPathTestHelper {
     Assert-True ($hostPrepText.Contains('$xidSql | & docker exec -i $pgCid sh -c')) 'configure-windows-host.ps1 must pipe XID SQL via stdin so PowerShell 5.1 native argument quoting cannot strip embedded quotes.'
     Assert-True (-not $hostPrepText.Contains('cat /run/secrets/')) 'configure-windows-host.ps1 must not invoke GNU cat on /run/secrets/ under Docker Desktop WSL 2 9p; use POSIX shell read -r instead.'
     Assert-True ($hostPrepText.Contains('IFS= read -r PGPASSWORD < /run/secrets/postgres_bootstrap_password')) 'configure-windows-host.ps1 must read postgres_bootstrap_password via POSIX built-in read -r.'
+
+    # Verify PostgreSQL 19 + PostGIS 3.7 contract and rollback-safe major-upgrade guards in PowerShell 5.1.
+    $postgisDockerfileText = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\postgis\Dockerfile'))
+    $initExtText = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\postgis\init-extensions.sql'))
+    Assert-True ($postgisDockerfileText.Contains('FROM postgis/postgis:19-3.7@sha256:')) 'postgis/Dockerfile must pin postgis/postgis:19-3.7 by digest.'
+    Assert-True ($postgisDockerfileText.Contains('ENV PGDATA=/var/lib/postgresql/data')) 'postgis/Dockerfile must pin PGDATA=/var/lib/postgresql/data.'
+    Assert-True ($postgisDockerfileText.Contains('/usr/local/bin/oscar-upgrade-pg-cluster')) 'postgis/Dockerfile must install /usr/local/bin/oscar-upgrade-pg-cluster.'
+    Assert-True (-not $initExtText.Contains('postgis_tiger_geocoder')) 'postgis/init-extensions.sql must not install retired postgis_tiger_geocoder.'
+    Assert-True ($composeText.Contains('/var/lib/postgresql:rw,noexec,nosuid,nodev,size=1m,mode=0755,uid=999,gid=999')) 'compose.yaml must mount tmpfs on /var/lib/postgresql to prevent anonymous PG 18+/19+ volumes.'
+
+    function Get-PostgresImage { return 'oscar-postgis:test' }
+    function Assert-LocalImage([string]$Image) { }
+    function Get-PostgresImageMajorVersion([string]$Image) { return '19' }
+    function Get-PostgresVolumeMajorVersion([string]$HelperImage, [string]$VolumeName = 'oscar_postgres_data') { return '19' }
+    $noopResult = Invoke-PostgresMajorUpgradeIfNeeded
+    Assert-True ($null -eq $noopResult) 'Invoke-PostgresMajorUpgradeIfNeeded must return null no-op when already at target major version.'
+    function Get-PostgresVolumeMajorVersion([string]$HelperImage, [string]$VolumeName = 'oscar_postgres_data') { return '20' }
+    $downgradeRejected = $false
+    try {
+        [void](Invoke-PostgresMajorUpgradeIfNeeded)
+    } catch {
+        $downgradeRejected = $_.Exception.Message.Contains('Refusing downgrade')
+    }
+    Assert-True $downgradeRejected 'Invoke-PostgresMajorUpgradeIfNeeded must fail closed when PG_VERSION is newer than target image.'
 
     Write-Host 'OSCAR Windows PowerShell 5.1 storage safety tests passed.' -ForegroundColor Green
 } finally {

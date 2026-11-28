@@ -258,6 +258,7 @@ postgis/Dockerfile
 postgis/archive-wal.sh
 postgis/merge-wal-restore.sh
 postgis/prepare-restore.sh
+postgis/upgrade-pg-cluster.sh
 postgis/init-app-role.sh
 postgis/init-extensions.sql
 validate-storage-archive.sh
