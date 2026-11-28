@@ -757,9 +757,9 @@ $result = [ordered]@{
         }
     }
     Assert-True ($relayFixture.Program -ceq 'powershell.exe' -and
-        $relayFixture.Arguments.Count -eq 7 -and
-        (($relayFixture.Arguments[0..5] -join [char]0) -ceq
-            (@('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand') -join [char]0)) -and
+        $relayFixture.Arguments.Count -eq 9 -and
+        (($relayFixture.Arguments[0..7] -join [char]0) -ceq
+            (@('-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-ExecutionPolicy', 'Bypass', '-EncodedCommand') -join [char]0)) -and
         -not ($relayFixture.Arguments -contains '-File') -and
         -not (($relayFixture.Arguments -join [char]0).Contains($relayFixture.Reason)) -and
         -not (($relayFixture.Arguments -join [char]0).Contains($relayFixture.Destination))) `

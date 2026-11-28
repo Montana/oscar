@@ -826,7 +826,7 @@ done
 assert_contains '\$pinned = @\('"'"'run'"'"', '"'"'--interactive'"'"'\)' "$setup_powershell_script"
 assert_contains '\$pinned = @\('"'"'run'"'"', '"'"'--interactive'"'"'\)' "$powershell_script"
 assert_contains "OSCAR_STORAGE_RELAY_PAYLOAD" "$setup_powershell_script"
-assert_contains "'-EncodedCommand', \\\$encodedCommand" "$setup_powershell_script"
+assert_contains "'-OutputFormat', 'Text', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', \\\$encodedCommand" "$setup_powershell_script"
 assert_contains "'Parameters\|ScriptPath'" "$setup_powershell_script"
 assert_not_contains "'-File', \\\$storageScript" "$setup_powershell_script"
 assert_contains 'for attempt in \{1\.\.30\}' "$setup_shell_script"

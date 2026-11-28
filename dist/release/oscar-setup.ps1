@@ -1137,7 +1137,7 @@ if (-not $parameters.ContainsKey('Command')) { throw 'Storage relay payload is m
     $previousRelay = [Environment]::GetEnvironmentVariable($relayName, 'Process')
     try {
         [Environment]::SetEnvironmentVariable($relayName, $payloadBase64, 'Process')
-        Invoke-External 'powershell.exe' @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encodedCommand)
+        Invoke-External 'powershell.exe' @('-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encodedCommand)
     } finally {
         [Environment]::SetEnvironmentVariable($relayName, $previousRelay, 'Process')
     }
