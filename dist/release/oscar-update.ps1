@@ -87,15 +87,19 @@ function Get-OscarVersion {
     return $v
 }
 
-function Assert-SemVer311 {
+function Assert-SemVerFormat {
     param([string]$Ver)
     if ($Ver -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$') {
         throw "Invalid release version format: $Ver"
     }
+}
+
+function Assert-SemVer40 {
+    param([string]$Ver)
+    Assert-SemVerFormat $Ver
     $maj = [int]$Matches[1]
-    $min = [int]$Matches[2]
-    if ($maj -lt 3 -or ($maj -eq 3 -and $min -lt 11)) {
-        throw "In-place system update requires OSCAR 3.11.0 or newer (received $Ver)."
+    if ($maj -lt 4) {
+        throw "In-place system update requires OSCAR 4.0.0 or newer (received $Ver)."
     }
 }
 
@@ -244,7 +248,7 @@ function Get-LatestGitHubRelease {
         $req = [System.Net.HttpWebRequest]::Create("$GitHubBase/releases/latest")
         $req.Method = 'GET'
         $req.AllowAutoRedirect = $false
-        $req.UserAgent = 'OSCAR-SystemUpdater/3.11'
+        $req.UserAgent = 'OSCAR-SystemUpdater/4.0'
         $req.Timeout = 10000
         try {
             $resp = [System.Net.HttpWebResponse]$req.GetResponse()
@@ -261,7 +265,7 @@ function Get-LatestGitHubRelease {
     } catch {}
 
     if (-not $discoveredVer) {
-        $atomResp = Invoke-WebRequest -UseBasicParsing -Uri "$GitHubBase/releases.atom" -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/3.11' } -TimeoutSec 15
+        $atomResp = Invoke-WebRequest -UseBasicParsing -Uri "$GitHubBase/releases.atom" -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/4.0' } -TimeoutSec 15
         if ($atomResp.Content -match '/releases/tag/v([0-9]+\.[0-9]+\.[0-9]+)["/?<]') {
             $discoveredVer = $Matches[1]
         }
@@ -270,12 +274,12 @@ function Get-LatestGitHubRelease {
     if (-not $discoveredVer) {
         throw "Unable to reach GitHub Releases at $GitHubBase (host may be offline; use -FromZip or GUI Offline Bundle Upload)."
     }
-    Assert-SemVer311 $discoveredVer
+    Assert-SemVerFormat $discoveredVer
 
     $dlUrl = "$GitHubBase/releases/download/v$discoveredVer/oscar-$discoveredVer.zip"
     $expectedSha = ''
     try {
-        $shaResp = Invoke-WebRequest -UseBasicParsing -Uri "$dlUrl.sha256" -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/3.11' } -TimeoutSec 15
+        $shaResp = Invoke-WebRequest -UseBasicParsing -Uri "$dlUrl.sha256" -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/4.0' } -TimeoutSec 15
         $shaText = if ($shaResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($shaResp.Content) } else { [string]$shaResp.Content }
         if ($shaText -match '\b([0-9a-fA-F]{64})\b') {
             $expectedSha = $Matches[1].ToLowerInvariant()
@@ -323,7 +327,7 @@ function Copy-DeploymentStateToTarget {
             Copy-Item -Path (Join-Path $s '*') -Destination $d -Force -ErrorAction SilentlyContinue
         }
     }
-    foreach ($receipt in @('.oscar-init-state', '.oscar-volume-adoption')) {
+    foreach ($receipt in @('.oscar-init-state')) {
         $rPath = Join-Path $SrcDir $receipt
         if (Test-Path -LiteralPath $rPath) {
             Copy-Item -LiteralPath $rPath -Destination (Join-Path $DstDir $receipt) -Force
@@ -376,14 +380,13 @@ function Invoke-SystemUpgrade {
                 $rel = Get-LatestGitHubRelease
                 $TargetVer = $rel.Version
                 if (-not $ExpectedSha) { $ExpectedSha = $rel.ExpectedSha256 }
-            } else {
-                Assert-SemVer311 $TargetVer
-                if (-not $ExpectedSha) {
-                    $shaUrl = "$GitHubBase/releases/download/v$TargetVer/oscar-$TargetVer.zip.sha256"
-                    $shaResp = Invoke-WebRequest -UseBasicParsing -Uri $shaUrl -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/3.11' } -TimeoutSec 15
-                    $shaTxt = if ($shaResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($shaResp.Content) } else { [string]$shaResp.Content }
-                    if ($shaTxt -match '\b([0-9a-fA-F]{64})\b') { $ExpectedSha = $Matches[1].ToLowerInvariant() }
-                }
+            }
+            Assert-SemVer40 $TargetVer
+            if (-not $ExpectedSha) {
+                $shaUrl = "$GitHubBase/releases/download/v$TargetVer/oscar-$TargetVer.zip.sha256"
+                $shaResp = Invoke-WebRequest -UseBasicParsing -Uri $shaUrl -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/4.0' } -TimeoutSec 15
+                $shaTxt = if ($shaResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($shaResp.Content) } else { [string]$shaResp.Content }
+                if ($shaTxt -match '\b([0-9a-fA-F]{64})\b') { $ExpectedSha = $Matches[1].ToLowerInvariant() }
             }
             if (-not $ExpectedSha) {
                 throw "Could not retrieve SHA-256 checksum for oscar-$TargetVer.zip."
@@ -395,7 +398,7 @@ function Invoke-SystemUpgrade {
                     $TargetVer = $Matches[1]
                 }
             }
-            Assert-SemVer311 $TargetVer
+            Assert-SemVer40 $TargetVer
         }
 
         if ($CreateBackupFirst) {
@@ -418,10 +421,10 @@ function Invoke-SystemUpgrade {
             Write-BridgeStatusJson -State 'RUNNING' -Stage 'DOWNLOADING' -Pct 38 -TargetVer $TargetVer -ReqId $ReqId -JobAction $JobAction -Message "Downloading oscar-$TargetVer.zip from GitHub Releases..."
             $curlExe = Join-Path $env:SystemRoot 'System32\curl.exe'
             if (Test-Path -LiteralPath $curlExe) {
-                & $curlExe -fL --retry 2 --connect-timeout 15 -A 'OSCAR-SystemUpdater/3.11' -o $dlDest $dlUrl
+                & $curlExe -fL --retry 2 --connect-timeout 15 -A 'OSCAR-SystemUpdater/4.0' -o $dlDest $dlUrl
                 if ($LASTEXITCODE -ne 0) { throw "Download failed for $dlUrl" }
             } else {
-                Invoke-WebRequest -UseBasicParsing -Uri $dlUrl -OutFile $dlDest -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/3.11' }
+                Invoke-WebRequest -UseBasicParsing -Uri $dlUrl -OutFile $dlDest -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/4.0' }
             }
             $ZipSource = $dlDest
         }

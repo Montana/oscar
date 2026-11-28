@@ -1,4 +1,4 @@
-# OSCAR 3.12.2 storage operations
+# OSCAR 4.0.0 storage operations
 
 This is the administrator runbook for OSCAR's PostgreSQL hot store, primary Parquet cold tier,
 direct daily journal, retained media, and optional single coordinated snapshot. Commands assume the extracted 3.12.0
@@ -181,7 +181,7 @@ located inside one of those roots).
 
 Each active root also has an administrator-owned `.oscar-storage-root` identity with format
 `oscar-storage-root-identity`, version `1`, the deployment UUID, root kind (`archive` or `backup`),
-claim time, and explicit-adoption audit fields. A missing marker on a nonempty active root,
+and claim time. A missing marker on a nonempty active root,
 a foreign deployment UUID, a swapped root kind, unsafe ownership/ACL, or a symlink/reparse-point
 marker is a hard failure. The Ubuntu archive root is a root-owned service-group directory mode
 `1770`; the sticky bit protects the root-owned marker. The
@@ -191,11 +191,8 @@ Docker-engine-equivalent privileged group. Backup commands require `OSCAR_BACKUP
 validate the applicable roots and Docker-volume identities. `backup-verify` may run with services
 offline, but not while the deployment policy is disabled. It publishes/replaces `VERIFIED` and
 normalizes permissions; any optional live-catalog write is separately volume-ownership-gated.
-
-An upgrade may adopt a verified, nonempty legacy root exactly once with
-`--adopt-legacy-storage-roots` on Ubuntu or `-AdoptLegacyStorageRoots` on Windows. Setup records
-`adoption=explicit-existing`, UTC time, and actor in each marker. Do not use adoption for an empty
-replacement path or a root from another deployment. Empty new roots are claimed automatically.
+Empty new roots are claimed automatically during `oscar init` or `oscar upgrade` when enabling
+`single` backup mode.
 
 Ubuntu:
 
@@ -213,41 +210,27 @@ Use local NTFS for a Windows release directory; do not put live database or jour
 cloud-synchronization folder. On Ubuntu, avoid network filesystems that cannot provide the required
 rename, force, ownership, and PostgreSQL semantics.
 
-### Existing pre-3.11.0 deployments
+### Clean-start `4.0.0` baseline & continual `4.0.0+` upgrades
 
-The complete 3.12.0 storage profile is not an automatic in-place conversion. `oscar upgrade` preserves
-the existing application configuration and database volume, and PostgreSQL data checksums are an
-initial-cluster property.
+OSCAR 4.0.0 establishes the clean-start global foundation: native versioned PostgreSQL 19.0 +
+PostGIS 3.7.0 (`PGDATA=/var/lib/postgresql/19/docker`, `--data-checksums`, zero anonymous volumes),
+single-pass streaming `PARQUET_PRIMARY` with WGS-84 spatial catalog envelopes, JDK 25 LTS, and
+Dual-LTS Ubuntu 24.04 / 26.04 + Windows 11 support. In-place `oscar upgrade` enforces a fail-closed
+`>= 4.0.0` floor so pre-4.0 pilot deployments (`3.5`–`3.12`) are replaced cleanly via `oscar init`
+while all future `4.0.0 -> 4.x -> 5.x` releases upgrade seamlessly in place — including automatic
+side-by-side PostgreSQL major-version upgrades inside `oscar_postgres_data` with exact per-table
+row-count parity checks and instant zero-copy rollback on failure.
 
-One narrow compatibility migration is automatic: supported `oscar upgrade` stops the application
-tier and runs the restartable daily-file lifecycle-index migration before startup. The tool reads
-the retained `/var/lib/oscar/config.json`, uses the configured Daily File Journal root/directory/zone,
-and skips safely when that module is absent. It upgrades an earlier 3.12.0 preview journal without
-scanning its historical tree on a live module thread. It does not convert a pre-3.11.0 database or
-configuration into the complete tiered-storage profile. The same deployment-scoped lock excludes
-backup, restore, and archive administration until the new services pass health checks. On failure,
-final metadata stays uncommitted while restart-safe work markers may remain; the application stays
-stopped, so fix the reported condition and rerun `upgrade`.
-
-The 3.12.0 observation schema also installs a corrected natural-key unique index that treats null
-feature, phenomenon-time, and result-time fields as equal. This is important because a null result
-time is normal for OSCAR observations. If an older database already contains duplicates under that
-corrected key, PostgreSQL deliberately refuses to create the index instead of choosing a row or
-silently retaining ambiguity. Audit and resolve those duplicates under an approved migration before
-attempting an in-place database upgrade. A fresh 3.12.0 database has no such cleanup requirement.
-
-For the disposable test systems, initialize a clean 3.12.0 deployment and new database. For a
-production pre-3.11.0 system whose history must remain available:
+If an early pre-4.0 pilot site has history that local policy requires preserving:
 
 1. freeze retention/deletion changes;
-2. take and verify the existing system's supported backup/export;
-3. retain the old deployment read-only for policy lookup;
-4. initialize 3.12.0 on clean state;
-5. validate lane configuration and workflows;
-6. migrate only records required by an approved, tested migration procedure; and
-7. preserve the pre-3.11.0 system until retention and audit owners accept the transition.
+2. take and verify the existing pilot system's supported export/backup;
+3. retain the old pilot deployment read-only for policy lookup;
+4. initialize OSCAR 4.0.0 on clean state (`oscar init`);
+5. validate lane configuration, storage workflows, and backups; and
+6. preserve the old pilot system until retention and audit owners accept the cutover.
 
-Do not erase an old production volume simply to make the 3.12.0 module start.
+Do not erase a needed pilot volume before its independent export is verified.
 
 ## Production rollout
 
@@ -337,9 +320,9 @@ off-site recovery point and apply the same policy to portable copies.
 
 The archive commands require a configured deployment. Backup, verification, and restore additionally
 require `OSCAR_BACKUP_MODE=single`; disabled mode returns opt-in guidance before any mutation.
-Mutating commands also require root/Administrator privileges. `backup-prune` is retired, hidden from
-launcher menus, and retained only as a no-op compatibility command that explains the one-snapshot
-`CURRENT` model.
+Mutating commands also require root/Administrator privileges. Single-snapshot atomic `CURRENT`
+rotation automatically replaces the previous verified snapshot after the new snapshot passes full
+acceptance, so manual snapshot pruning is unnecessary.
 
 The coordinated backup excludes the reserved `/var/lib/oscar/duckdb-tmp` path exactly. Keep that
 default for scratch stored in OSCAR's persistent state. A custom DuckDB temporary parent is valid
@@ -888,7 +871,7 @@ Track at least:
 | Retained-media lane parent cannot be resolved | No new manifest; source and retry state remain | Verify the RPM/camera systems are members of the intended OSH lane and that the deployed PostgreSQL datastore supports `getParent`; do not relabel an existing manifest by hand |
 | Media publication fails | Partial set stays invisible; source preserved; retry ledger records failure | Check FFmpeg, source integrity, filesystem/rename/space; allow idempotent retry |
 | Pressure cleanup cannot reach target | Protected data stays; error is logged | Add capacity or perform approved cold/media retention; never remove journal/adjudication files ad hoc |
-| PostgreSQL reports archiver activity or an external WAL mount | Deployment drifted from the 3.12.2 profile | Stop rollout, preserve legacy data, restore `archive_mode=off`/no-WAL-bind configuration through the supported release, and requalify backup/restore |
+| PostgreSQL reports archiver activity or an external WAL mount | Deployment drifted from the 4.0.0 profile | Stop rollout, preserve legacy data, restore `archive_mode=off`/no-WAL-bind configuration through the supported release, and requalify backup/restore |
 | Backup fails | `.partial` or finalized-but-unverified directory remains; services are resumed where possible | Check `status`, preserve diagnostics, correct the cause, then re-verify or run a new backup |
 | Restore fails | Deployment may remain stopped/partial | Keep producers disconnected; preserve `pre-restore-*`; repair cause and repeat from the same verified backup or escalate |
 | PostgreSQL shutdown errors appear during OSCAR stop/restart | Qualification fails; OSCAR may not complete its database-backed module drain | Use the release `oscar` launcher, which stops gateway, OSCAR, and PostgreSQL sequentially; confirm the media-retention cancellation log completes, preserve logs, and do not substitute an unscoped multi-service Compose stop/restart |

@@ -22,9 +22,9 @@ Confirm the running gateway reports `nginx/1.30.7` (or a newer patched version),
 ## Supported deployment and operation hosts
 
 - Windows 11 x86-64 with Docker Desktop and WSL 2
-- Ubuntu Server 24.04 x86-64 with Docker Engine and the Compose plugin
+- Ubuntu Server 24.04 LTS or 26.04 LTS x86-64 with Docker Engine and the Compose plugin
 
-The 3.12.2 storage profile fails closed on macOS because Docker Desktop for Mac cannot satisfy this
+The 4.0.0 storage profile fails closed on macOS because Docker Desktop for Mac cannot satisfy this
 release's tested bind-root ownership and recovery-media isolation contract. Use Ubuntu or Windows
 for initialization and operation; a Mac may still be used for source inspection or non-deployment
 development.
@@ -392,7 +392,7 @@ Extract the offline ZIP into a local NTFS directory. From an Administrator Windo
 The equivalent CLI command is `oscar.bat verify`. Verification requires the exact bundle inventory:
 every allowed regular payload file appears once in `SHA256SUMS`, every listed digest matches, only
 OSCAR's closed non-executable runtime state paths (`.env`, `.oscar-init-state`,
-`.oscar-volume-adoption`, the four `secrets/*.txt` files, `tls/server.{crt,key}`, and
+the four `secrets/*.txt` files, `tls/server.{crt,key}`, and
 `pre-restore-<id>` credential backups) may exist outside `SHA256SUMS` after initialization, and no
 extra, linked, reparse-point, aliased, or prefix-colliding path is accepted. OSCAR records a receipt
 for audit, but every later mutating `init` or `upgrade` repeats the full pass before it can execute a
@@ -454,7 +454,7 @@ Docker Compose mounts secrets read-only. On Ubuntu, the setup CLI makes `secrets
 
 ### Authentication, offline Passkeys, persistent sessions, SSO & remote-access tunnel
 
-OSCAR 3.12.2 manages operator and service identities without requiring command-line edits or external internet access:
+OSCAR 4.0.0 manages operator and service identities without requiring command-line edits or external internet access:
 
 1. **Persistent "Stay Signed In Until Logout" Sessions & High-Throughput Auth Hardening:** Fresh configurations default `idleTimeoutSeconds = 0`, `absoluteTimeoutSeconds = 0`, `persistSessions = true`, and `allowKeepSignedIn = true` (`persistentCookieMaxAgeSeconds = 31536000`). Only SHA-256 digests of active `OSCAR_SESSION` cookies are stored in `/var/lib/oscar/.moduledata/oscar-identity.json` (`0600`), bounded by an automatic per-user session cap so long-running headless/kiosk clients never cause unbounded identity-store growth, while a short-TTL verified Basic Auth credential cache eliminates redundant 310,000-iteration PBKDF2 hashing on burst API/MQTT polling without caching failed logins. Dedicated gatehouse workstations stay signed in across browser restarts, host reboots, and `oscar upgrade` until the user clicks **Log Out** or an administrator disables/revokes the account. Shared shift kiosks can switch to timed sessions (for example, `30m` idle / `8h` max) in **Users & Access -> Sign-In & SSO Policy**.
 2. **Non-IT Users & Access Console (`/users` in OSCAR Viewer):**
@@ -523,7 +523,7 @@ Organizations that operate multiple firewalled or NATed OSCAR sites and want a s
    ```sh
    ./oscar-hub.sh add-site north-gate --display-name "North Gate Portal" --with-trusted-headers
    ```
-   Copy `state/tokens/north-gate.token` securely to that OSCAR 3.12.2 host and run OSCAR's built-in remote-access helper (then delete the temporary token file):
+   Copy `state/tokens/north-gate.token` securely to that OSCAR 4.0.0 host and run OSCAR's built-in remote-access helper (then delete the temporary token file):
    ```sh
    # Ubuntu Server 24.04
    sudo bash oscar-remote-access.sh configure \
@@ -546,7 +546,7 @@ Organizations that operate multiple firewalled or NATed OSCAR sites and want a s
    - **Coexistence with Local Offline Accounts & Node Data Federation:** Central `oidc`/`tunnel` accounts never overwrite local `authSource = "local"` accounts, so site-local Passkeys and PBKDF2 passwords continue working on the local LAN during WAN outages. For server-to-server alarm/video aggregation onto a Central OSCAR Viewer, mint a dedicated `oscar_fed_...` **Federation Service Token** on each site and add `north-gate.hub.example.org` (`HTTPS`, port `443`) on Central's **Servers** page so disabling a human employee never interrupts site-to-central telemetry.
    - **Zero-Trust Remote Practice Sandbox (`https://<site>-sandbox.<hub>`):** `oscar-hub.sh add-site` and `oscar.sh remote-access` automatically register a companion **`<site>-sandbox.<hub>`** Web service over the **same single outbound `oscar-tunnel` connector token** (`octelium connect --serve-all` -> loopback `127.0.0.1:18444` -> `https://host.docker.internal:8444`). Remote users click **Launch Practice Sandbox** inside **Guided Walkthrough** or **Help (`?`)** on `https://<site>.<hub>` and open **`https://<site>-sandbox.<hub>`** over standard HTTPS `:443` with valid **Let's Encrypt TLS**, **shared parent-domain WebAuthn Passkeys (`rpId = <hub>`)**, Authentik OIDC / Verified Tunnel SSO, and `/sensorhub/admin` split-pane training enabled inside `<site>-sandbox.<hub>` (while `/sensorhub/admin` remains blocked on operational `<site>.<hub>`), alongside direct `https://<host>:8444` access on the local LAN.
 
-The application configuration is copied into the `oscar_state` volume on first startup. Runtime configuration saves update only that persistent copy. Application libraries and viewer assets remain read-only in the image. PostgreSQL data is stored in the `postgres_data` volume. OSCAR 3.12.2 uses a long-lived host bind for the primary Parquet cold tier (`OSCAR_ARCHIVE_DIR`) so multi-year archives can reside on a dedicated host volume, survive `docker compose down -v` or Docker Desktop resets, and undergo direct host-side ACL, `.oscar-storage-root`, and offline backup verification; on Windows WSL 2 `9p`/`drvfs` mounts, OSCAR automatically caches SHA-256-verified Parquet generations inside a disk-proportional (`2–8 GiB`, excluded from backups) native `ext4` cache (`/var/lib/oscar/.cache/oscar-9p-parquet-cache`) so repeat historical queries avoid cross-VM `9p` read amplification without giving up host-bind durability. Keep `OSCAR_JAVA_OPTS` aligned with `.env.example` rather than forcing oversized `ForkJoinPool.common.parallelism` values on 4–8 core hosts. PostgreSQL runs with `archive_mode=off`, no external archive command, and no WAL bind. An existing `OSCAR_WAL_ARCHIVE_DIR` is preserved only to avoid deleting legacy data; current schema-v1/v2 restore does not use it. Fresh deployments set `OSCAR_BACKUP_MODE=disabled`; after explicit `single` opt-in, `OSCAR_BACKUP_DIR` is an operator-selected safe absolute host path that does not overlap the release or archive roots and is never mounted into a long-running service. A separate physical drive is recommended for failure isolation but is not required. A Docker named-volume backup or Parquet copy alone is incomplete.
+The application configuration is copied into the `oscar_state` volume on first startup. Runtime configuration saves update only that persistent copy. Application libraries and viewer assets remain read-only in the image. PostgreSQL 19.0 + PostGIS 3.7.0 data is stored in the `postgres_data` volume mounted directly at `/var/lib/postgresql` using native versioned `PGDATA=/var/lib/postgresql/19/docker` (zero anonymous Docker volumes). OSCAR 4.0.0 uses a long-lived host bind for the primary Parquet cold tier (`OSCAR_ARCHIVE_DIR`) so multi-year archives can reside on a dedicated host volume, survive `docker compose down -v` or Docker Desktop resets, and undergo direct host-side ACL, `.oscar-storage-root`, and offline backup verification; on Windows WSL 2 `9p`/`drvfs` mounts, OSCAR automatically caches SHA-256-verified Parquet generations inside a disk-proportional (`2–8 GiB`, excluded from backups) native `ext4` cache (`/var/lib/oscar/.cache/oscar-9p-parquet-cache`) so repeat historical queries avoid cross-VM `9p` read amplification without giving up host-bind durability. Keep `OSCAR_JAVA_OPTS` aligned with `.env.example` (JDK 25 LTS with `-XX:+UseCompactObjectHeaders` and G1GC concurrent idle-heap uncommitting) rather than forcing oversized `ForkJoinPool.common.parallelism` values on 4–8 core hosts. The Nginx TLS gateway keeps `keepalive 128` to `oscar_backend` and serves `/sensorhub/mqtt` with explicit unbuffered WebSocket proxying (`proxy_buffering off; proxy_request_buffering off;`). PostgreSQL runs with `archive_mode=off`, no external archive command, and no WAL bind. Fresh deployments set `OSCAR_BACKUP_MODE=disabled`; after explicit `single` opt-in, `OSCAR_BACKUP_DIR` is an operator-selected safe absolute host path that does not overlap the release or archive roots and is never mounted into a long-running service. A separate physical drive is recommended for failure isolation but is not required. A Docker named-volume backup or Parquet copy alone is incomplete.
 
 The OSCAR service keeps the general-purpose `/tmp` tmpfs `noexec`. Embedded Java native libraries,
 including DuckDB JDBC and JavaCPP/FFmpeg, are extracted instead to a separate 256 MiB tmpfs at
@@ -665,9 +665,9 @@ sudo bash oscar.sh update apply
 
 If container startup or HTTPS `/healthz` readiness fails during cutover, the host update agent automatically rolls back to the untouched previous release directory and restores service.
 
-### Manual Clean-Directory Upgrade
+### Manual Clean-Directory Upgrade (`4.0.0+` Continual Upgrade Path)
 
-For a 3.12.0-or-newer same-storage-profile upgrade, create and verify a coordinated snapshot first when the site has explicitly selected `OSCAR_BACKUP_MODE=single`. A disabled site must use its separately approved protection procedure or opt in through `upgrade` before invoking backup or restore. A pre-3.11.0 release does not have this CLI; use that release's supported backup/export procedure and retain the old system read-only until the separately qualified migration is complete. Extract the new release into a clean sibling directory; do not overlay it on the previous release because removed files would otherwise remain in the image build context. Copy only `.env`, `secrets/`, and `tls/` from the existing deployment into the clean release directory. If the deployment has a `.oscar-volume-adoption` receipt, copy that file too. Preserve `OSCAR_BACKUP_MODE`, the absolute active `OSCAR_ARCHIVE_DIR` and `OSCAR_BACKUP_DIR` values, and any existing absolute `OSCAR_WAL_ARCHIVE_DIR` compatibility binding; setup must never delete legacy roots or data while changing modes. Before starting services, use `docker compose config` to confirm the archive bind and the absence of a PostgreSQL WAL bind, then inspect the single mode and backup-root entries in `.env`. Compose attaches the exact external volumes `oscar_oscar_state` and `oscar_postgres_data`; setup owns their creation and validates deployment identity. Then run:
+For any `4.0.0`-or-newer in-place upgrade (`4.0.0 -> 4.x -> 5.x`), create and verify a coordinated snapshot first when the site has explicitly selected `OSCAR_BACKUP_MODE=single` (or sync an attached `OSCAR_BACKUP` USB NVMe drive). A disabled site must use its separately approved protection procedure or opt in through `upgrade` before invoking backup or restore. Pre-4.0 pilot releases (`3.5`–`3.12`) are outside the `4.0.0+` in-place upgrade floor and require a fresh `oscar init` installation on `4.0.0`; `upgrade` fails closed before mutating `.env` or images if `OSCAR_VERSION < 4.0.0`. Extract the new release into a clean sibling directory; do not overlay it on the previous release because removed files would otherwise remain in the image build context. Copy only `.env`, `secrets/`, and `tls/` from the existing deployment into the clean release directory. Preserve `OSCAR_BACKUP_MODE` and the absolute active `OSCAR_ARCHIVE_DIR` and `OSCAR_BACKUP_DIR` values; setup must never delete existing data while changing modes. Before starting services, use `docker compose config` to confirm the archive bind, the native `postgres_data:/var/lib/postgresql` mount, and the absence of a PostgreSQL WAL bind, then inspect the mode and backup-root entries in `.env`. Compose attaches the exact external volumes `oscar_oscar_state` and `oscar_postgres_data`; setup owns their creation and validates deployment identity. Then run:
 
 ```powershell
 .\oscar.bat upgrade
@@ -677,26 +677,7 @@ For a 3.12.0-or-newer same-storage-profile upgrade, create and verify a coordina
 sudo bash oscar.sh upgrade
 ```
 
-The command preserves existing settings and data while normalizing the required 3.12.0 managed
-bindings: deployment identity, exact backup mode, absolute external storage roots, and the canonical backup-key
-binding. A legacy deployment may also receive a generated backup key plus explicit volume/root
-adoption metadata when the corresponding adoption options are supplied. After those guarded
-normalizations it updates `OSCAR_VERSION`, validates Compose, prepares the versioned images,
-stops the application tier, and runs the new image's restartable offline daily-file lifecycle-index
-migration using the Daily File Journal root, journal directory, and calendar zone from the persisted
-`/var/lib/oscar/config.json`. If that module is absent the narrow migration is skipped. An already
-indexed journal creates no new work markers; an empty configured journal may receive its durable
-metadata. Completion metadata is committed last, so a crash or validation failure may leave only
-idempotent work markers plus an explicit restart marker. OSCAR remains stopped and the same
-`upgrade` command is safe to retry. The deployment-scoped storage lock excludes backup, restore,
-and archive-administration commands from the ordered stop through migration and the force-recreated,
-health-checked restart. The workflow retains the fixed `oscar_state`
-and `postgres_data` volumes plus the exact external archive and preserved legacy/backup roots. Recreating every
-container is required even when an image and service model are unchanged: release-local secret,
-certificate, and gateway-config bind sources and the Compose `working_dir`/`config_files` provenance
-must point to the new clean release directory. It never removes volumes or external storage roots.
-OSCAR health includes complete recursive module readiness, so a successful command cannot return
-while lane RPM or camera initialization is still in flight.
+The command enforces the fail-closed `>= 4.0.0` upgrade floor, preserves existing settings and data while validating deployment identity, exact backup mode, absolute external storage roots, and canonical credential bindings, updates `OSCAR_VERSION`, validates Compose, prepares the versioned images, stops `gateway` and `oscar` in dependency order under the deployment-scoped storage lock, performs an automatic side-by-side PostgreSQL major-version upgrade whenever the target `oscar-postgis` image advances the PostgreSQL major version (moving `/var/lib/postgresql/<old_major>` to `/var/lib/postgresql/.oscar-rollback-<old_major>` via atomic same-volume `rename(2)`, initializing `/var/lib/postgresql/<target_major>/docker` with `--data-checksums`, verifying exact per-table row-count parity, performing instant zero-copy rollback on any error including `compose up --wait`, and removing `.oscar-rollback-<old_major>` only after all services become healthy), and force-recreates all containers cleanly. The workflow retains the fixed `oscar_state` and `postgres_data` volumes plus the exact external archive and backup roots. Recreating every container is required even when an image and service model are unchanged: release-local secret, certificate, and gateway-config bind sources and the Compose `working_dir`/`config_files` provenance must point to the new clean release directory. It never removes volumes or external storage roots. OSCAR health includes complete recursive module readiness, so a successful command cannot return while lane RPM or camera initialization is still in flight.
 
 Confirm the result with `oscar.bat status`
 (Windows) or `sudo bash oscar.sh status` (Ubuntu).
@@ -704,36 +685,24 @@ Confirm the result with `oscar.bat status`
 Retire the previous extracted release directory only after all upgraded services are healthy and
 `docker inspect` confirms that every container's release-local bind sources and Compose
 `working_dir`/`config_files` labels refer to the new directory. The absolute archive and backup
-roots intentionally continue to refer to the persistent paths copied in `.env`; a legacy-WAL
-binding only preserves the location of existing compatibility data. Do not remove a
+roots intentionally continue to refer to the persistent paths copied in `.env`. Do not remove a
 previous release's parent or sibling storage directory merely because its service containers were
 replaced.
 
-Setup creates both named volumes with an `OSCAR_DEPLOYMENT_ID` label and refuses missing, mixed, or
-foreign ownership. Compose treats those exact names as external resources and never creates or
-relabels them. For a pre-label deployment only, first verify from the old release and Docker
-metadata that **both** `oscar_oscar_state` and `oscar_postgres_data` belong together. Then acknowledge
-that one-time adoption with `oscar.bat upgrade -AdoptLegacyVolumes` or
-`sudo bash oscar.sh upgrade --adopt-legacy-volumes`. Setup records both immutable Docker volume
-creation times and the deployment ID in `.oscar-volume-adoption`; later mismatches fail closed.
-Never use this switch to combine volumes from different installations, and preserve the receipt on
-every subsequent clean-directory upgrade.
+Setup creates both named volumes (`oscar_oscar_state` and `oscar_postgres_data`) with an
+`OSCAR_DEPLOYMENT_ID` label and refuses missing, mixed, or foreign ownership. Compose treats those
+exact names as external resources and never creates or relabels them. Each host-bound archive and
+enabled-backup root likewise receives an administrator-owned `.oscar-storage-root` version-1 identity
+bound to `OSCAR_DEPLOYMENT_ID` and the exact root kind. Setup rejects a foreign UUID, swapped kind,
+unsafe marker, or unexpected nonempty root before claiming any path. Backups exclude these host-local
+markers, and restore preserves and revalidates the target markers instead of accepting identities
+from backup media.
 
-Storage-root ownership is a separate gate. New roots receive an administrator-owned
-`.oscar-storage-root` version-1 identity bound to `OSCAR_DEPLOYMENT_ID` and the exact root kind. A
-nonempty pre-3.11.0 active archive or backup root without that marker requires a one-time, reviewed
-`oscar.bat upgrade -AdoptLegacyStorageRoots` or
-`sudo bash oscar.sh upgrade --adopt-legacy-storage-roots`. The marker records the adoption time and
-actor. Setup rejects a foreign UUID, swapped kind, unsafe marker, or unacknowledged nonempty root
-before claiming any path. Backups exclude these host-local markers, and restore preserves and
-revalidates the target markers instead of accepting identities from backup media. A retired
-legacy-WAL tree is neither claimed nor mutated by current setup.
+The OSCAR application libraries and exported Viewer are part of the `oscar:<version>` image. A restart does not rebuild that image. To test OSCAR 4.0.0 from a connected release artifact, prepare the clean release directory as described above. Use `init` and fresh state for a new 4.0.0 deployment; use `upgrade` when upgrading an existing `4.0.0+` deployment in place. Confirm that `docker compose images` reports `oscar:4.0.0` before accepting the test result.
 
-The OSCAR application libraries and exported Viewer are part of the `oscar:<version>` image. A restart does not rebuild that image. To test OSCAR 3.12.2 from a connected release artifact, prepare the clean release directory as described above. Use `init` and fresh state for the complete 3.12.0 storage profile; use `upgrade` only when intentionally retaining the existing storage/configuration profile. Confirm that `docker compose images` reports `oscar:3.12.2` before accepting the test result.
+Release image tags are immutable once published. Connected `init` and `upgrade` rebuild both local image contexts (`oscar:4.0.0` and `oscar-postgis:4.0.0`) before recreating services, even when those tags already exist, so a pre-release same-tag iteration cannot silently retain an older application or restore helper. On Ubuntu this is equivalent to `OSCAR_VERSION=4.0.0 docker compose build oscar postgres`. The Windows setup performs two bounded `docker build` operations, including `docker build --platform linux/amd64 --build-arg OSCAR_VERSION=4.0.0 --tag oscar-postgis:4.0.0 --file postgis/Dockerfile postgis`; this avoids Docker Compose 5.6's in-tree Dockerfile entitlement regression without granting wildcard filesystem access. The regression platform check requires each packaged helper to match its deployed image byte-for-byte. Never replace a published `oscar:4.0.0` image with different contents.
 
-Release image tags are immutable once published. Connected `init` and `upgrade` rebuild both local image contexts (`oscar:3.12.2` and `oscar-postgis:3.12.2`) before recreating services, even when those tags already exist, so a pre-release same-tag iteration cannot silently retain an older application or restore helper. On Ubuntu this is equivalent to `OSCAR_VERSION=3.12.0 docker compose build oscar postgres`. The Windows setup performs two bounded `docker build` operations, including `docker build --platform linux/amd64 --build-arg OSCAR_VERSION=3.12.0 --tag oscar-postgis:3.12.2 --file postgis/Dockerfile postgis`; this avoids Docker Compose 5.6's in-tree Dockerfile entitlement regression without granting wildcard filesystem access. The regression platform check requires each packaged helper to match its deployed image byte-for-byte. Never replace a published `oscar:3.12.2` image with different contents.
-
-The default configuration for a new installation is labeled `OSCAR 3.12.2`. An upgrade preserves `/var/lib/oscar/config.json`, including a customized deployment name, so the Admin UI may continue to display the prior or site-specific label. Do not overwrite that value merely to display a version number. Use `OSCAR_VERSION` in `.env` and `docker compose images` to verify the running release. The OSCAR image also stamps that value into the OCI `org.opencontainers.image.version` label; inspect it on PowerShell or a POSIX shell with `docker image inspect oscar:3.12.2 --format '{{json .Config.Labels}}'` and require the label value `3.12.2` before accepting the image.
+The default configuration for a new installation is labeled `OSCAR 4.0.0`. An upgrade preserves `/var/lib/oscar/config.json`, including a customized deployment name, so the Admin UI may continue to display the prior or site-specific label. Do not overwrite that value merely to display a version number. Use `OSCAR_VERSION` in `.env` and `docker compose images` to verify the running release. The OSCAR image also stamps that value into the OCI `org.opencontainers.image.version` label; inspect it on PowerShell or a POSIX shell with `docker image inspect oscar:4.0.0 --format '{{json .Config.Labels}}'` and require the label value `4.0.0` before accepting the image.
 
 On Windows, setup and storage administration stream every bounded shell body and direct `psql`
 statement into the one-shot container over UTF-8 standard input. The direct `docker run` adapter owns
@@ -745,11 +714,9 @@ quoted values exactly under Windows PowerShell 5.1 native argument handling. A f
 check leaves the receipt in `INITIALIZING`; correct the reported problem and rerun `oscar.bat init`
 from the same release and protected runtime state rather than deleting the volumes.
 
-### 3.12.2 storage migration boundary
+### 4.0.0 clean-start baseline & forward upgrade contract
 
-OSCAR 3.12.2 changes the default database module, write path, daily-file source capture, media-retention format, and PostgreSQL initialization. `upgrade` deliberately does not overwrite the saved module configuration or recreate the PostgreSQL cluster, so an upgraded pre-3.11.0 system does not automatically gain the complete 3.12.0 storage profile or data checksums.
-
-Initialize the current test systems and new production systems with a fresh 3.12.0 database/configuration. If existing production history must be retained, keep the old system read-only after a verified backup and use a separately designed and tested migration. Do not delete production volumes merely to make the new module start. Follow the parity, restore-drill, and bounded hot-deletion validation in [`../../docs/STORAGE_OPERATIONS.md`](../../docs/STORAGE_OPERATIONS.md).
+OSCAR 4.0.0 establishes the permanent clean-start global foundation: native versioned PostgreSQL 19.0 + PostGIS 3.7.0 (`PGDATA=/var/lib/postgresql/19/docker`, `--data-checksums`, zero anonymous volumes), JDK 25 LTS, Ubuntu 24.04 & 26.04 Dual-LTS support, and single-pass streaming `PARQUET_PRIMARY` with WGS-84 spatial catalog envelopes. Early pre-4.0 pilot installations (`3.5`–`3.12`) are replaced with a fresh `oscar init` installation on `4.0.0` (keep any prior pilot system read-only after export if local policy requires it), and every subsequent `4.0.0 -> 4.x -> 5.x` release — including future PostgreSQL major versions — upgrades cleanly in place without legacy adoption switches. Follow the parity, restore-drill, and bounded hot-deletion validation in [`../../docs/STORAGE_OPERATIONS.md`](../../docs/STORAGE_OPERATIONS.md).
 
 The OSCAR container keeps `/var/lib/oscar/config.json` readable and writable only by the OSCAR runtime user (`0600`) and repairs older read-only copies during startup. After importing a lane CSV, wait for every lane to appear under **Sensors**, select the global **Save** action, restart OSCAR, and confirm that the same lanes reload. Historical systems in PostgreSQL are not proof that runtime sensor modules were saved; an empty **Sensors** tree after restart indicates that the module configuration was not persisted.
 
@@ -757,9 +724,9 @@ On Windows, OSCAR grants the local `docker-users` group read-only access to the 
 
 ## Storage administration
 
-The release implements an opt-in one-current-snapshot backup/verification/restore workflow,
+The release implements an opt-in one-current-snapshot backup/verification/restore workflow (with automatic atomic `CURRENT` snapshot rotation),
 retention holds, and archive status, integrity, portable export, and restartable tokenized deletion
-commands. `backup-prune` is retired and performs no deletion. The full procedures are in:
+commands. The full procedures are in:
 
 - [`../../docs/STORAGE_ARCHITECTURE.md`](../../docs/STORAGE_ARCHITECTURE.md)
 - [`../../docs/DATA_LIFECYCLE.md`](../../docs/DATA_LIFECYCLE.md)

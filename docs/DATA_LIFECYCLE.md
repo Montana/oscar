@@ -1,11 +1,11 @@
-# OSCAR 3.12.2 data lifecycle and retention policy
+# OSCAR 4.0.0 data lifecycle and retention policy
 
 This document defines when OSCAR data changes form, when it may be removed, and which safety gates
 apply. It complements the [storage architecture](STORAGE_ARCHITECTURE.md) and the operational
 procedures in [Storage operations](STORAGE_OPERATIONS.md).
 
-This policy applies to the supported Ubuntu Server 24.04 x86-64 and Windows 11 x86-64 deployment
-hosts. macOS deployment and storage operations fail closed; it is not a supported storage host.
+This policy applies to the supported Ubuntu Server 24.04 / 26.04 LTS x86-64 and Windows 11 x86-64
+deployment hosts. macOS deployment and storage operations fail closed; it is not a supported storage host.
 
 > **Companion Video Guides:** Watch [Module 03 — Verify Parquet Cold Archive & Single-Snapshot Backup (`03-archive-and-snapshot-backup.mp4`)](https://github.com/ORNL/oscar-video-guides/blob/main/videos/03-archive-and-snapshot-backup.mp4) and [Module 04 — Configure OSCAR Service, Retention & Custom Disposition Codes (`04-admin-oscar-service-and-custom-codes.mp4`)](https://github.com/ORNL/oscar-video-guides/blob/main/videos/04-admin-oscar-service-and-custom-codes.mp4) in [VIDEO_GUIDES.md](VIDEO_GUIDES.md).
 
@@ -26,7 +26,7 @@ hosts. macOS deployment and storage operations fail closed; it is not a supporte
 | Daily files, reports, adjudication, sitemap | Remain in application state | Site policy and explicit administration | No by storage-pressure cleanup |
 | Cold archive generation | Primary cold tier; `ACTIVE` during verified stage retirement, then `SEALED` after the complete stage child is gone | Explicit dry-run plan selecting only `SEALED` generations, review, unexpired one-time token, no hold, object hash recheck | No; an administrator must run `archive purge` |
 | Docker logs | JSON log rotation | Docker rotation settings | Yes, size-based rotation |
-| Coordinated recovery snapshot | Disabled by default; manual `single` mode commits one schema-v2 snapshot through authenticated `CURRENT` | Full HMAC/checksum/tar/`pg_verifybackup` verification and journal confirmation before pointer replacement | A prior non-current snapshot is cleaned only after the new pointer commits and the candidate independently passes full schema-v2 acceptance; all other candidates are preserved; `backup-prune` is retired |
+| Coordinated recovery snapshot | Disabled by default; manual `single` mode commits one schema-v2 snapshot through authenticated `CURRENT` | Full HMAC/checksum/tar/`pg_verifybackup` verification and journal confirmation before pointer replacement | A prior non-current snapshot is cleaned only after the new pointer commits and the candidate independently passes full schema-v2 acceptance; all other candidates are preserved |
 
 Defaults are starting points, not universal retention policy. The site owner must set periods that
 meet regulatory, evidentiary, privacy, legal-hold, and capacity requirements.
@@ -190,7 +190,7 @@ its rows in ID order, loads the exact hot IDs in bounded batches, and compares c
 digests. The receipt records expected/actual rows and success or failure. A failed receipt leaves
 all hot data in place.
 
-The shipped 3.12.2 profile sets `deleteHotAfterArchive=true`. In `PARQUET_PRIMARY`, this means
+The shipped 4.0.0 profile sets `deleteHotAfterArchive=true`. In `PARQUET_PRIMARY`, this means
 relation-level retirement rather than row-wise deletion or a rollback-grace overlap. Before a child
 can retire, every row must have an `ACTIVE` or `SEALED` exact owner with a successful
 `HOT_COLD_PARITY` receipt, and the worker re-hashes each authoritative Parquet object. Under the

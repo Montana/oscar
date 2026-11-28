@@ -1,7 +1,7 @@
 # OSCAR Quick Start
 
-OSCAR 3.12.2 deployment and storage operation are supported only on Windows 11 x86-64 with Docker
-Desktop/WSL 2 and Ubuntu Server 24.04 x86-64 with Docker Engine/Compose. macOS is limited to source
+OSCAR 4.0.0 deployment and storage operation are supported only on Windows 11 x86-64 with Docker
+Desktop/WSL 2 and Ubuntu Server 24.04 LTS or 26.04 LTS x86-64 with Docker Engine/Compose. macOS is limited to source
 inspection and non-deployment development; initialization, start, restart, upgrade, and storage
 operations fail closed there. Before sizing a host or configuring camera H.264 resolution, frame
 rate, and keyframe intervals for `1–50` RPMs and `2–100` cameras (or optional per-lane OCR and
@@ -78,12 +78,12 @@ startup is registered for future reboots, and run `oscar.bat init` again. Docker
 review and acceptance are administrator actions; OSCAR never accepts that agreement on the
 organization's behalf.
 
-## Ubuntu Server 24.04
+## Ubuntu Server 24.04 & 26.04 LTS
 
 For step-by-step instructions tailored to users unfamiliar with Ubuntu or OSCAR—including bootable USB links, **off-site hotel-room Wi-Fi/DHCP staging with 1-command static-IP on-site cutover**, **bare-metal air-gapped USB setup with zero internet and zero DHCP**, declarative `autoinstall`/Netplan/Ansible YAML files, and **discovering unknown camera/RPM IP addresses**—read [`UBUNTU_FIELD_SETUP_GUIDE.md`](../../docs/UBUNTU_FIELD_SETUP_GUIDE.md).
 
-1. Choose `oscar-3.12.2-ubuntu-x86_64-offline-full.zip` for air-gapped sites without internet (or slow hotel Wi-Fi), or `oscar-3.12.2.zip` when installing over fast internet.
-2. Prepare the Ubuntu 24.04 host (installs official Docker Engine + Compose v2 from bundled `.deb`s or APT, expands Ubuntu's default `100 GiB` LVM root volume if `--expand-lvm` is passed, masks sleep/suspend, disables automatic unattended-upgrade reboots, bounds offline boot-wait timeouts, and tunes socket buffers):
+1. Choose `oscar-4.0.0-ubuntu-x86_64-offline-full.zip` for air-gapped sites without internet (or slow hotel Wi-Fi), or `oscar-4.0.0.zip` when installing over fast internet.
+2. Prepare the Ubuntu 24.04 or 26.04 LTS host (installs official Docker Engine + Compose v2 from bundled `.deb`s or APT, expands Ubuntu's default `100 GiB` LVM root volume if `--expand-lvm` is passed, masks sleep/suspend, disables automatic unattended-upgrade reboots, bounds offline boot-wait timeouts, and tunes socket buffers):
 
 ```sh
 sudo bash verify-bundle.sh   # when using ubuntu-x86_64-offline-full
@@ -221,20 +221,17 @@ After full acceptance it atomically replaces the HMAC-authenticated `CURRENT` po
 the previous non-current fully accepted schema-v2 snapshot be removed. A confirmation failure
 leaves the previous `CURRENT` authoritative. The explicit
 `backup-verify` command can run with PostgreSQL stopped: it uses a one-shot utility container and
-treats the live catalog receipt as optional. Restore additionally requires matching 3.12.0 backup,
-current-release, and backed-up release-config identities plus every exact local Compose image.
+treats the live catalog receipt as optional. Restore additionally requires matching `4.0.0+` backup,
+current-release, and backed-up release-config identities, matching PostgreSQL major version (`PG_VERSION`) for the native `/var/lib/postgresql/<major>/docker` cluster, and every exact local Compose image.
 Plan backup capacity for the old snapshot plus one complete replacement: one snapshot is the
 steady-state logical result, not the peak space required while `CURRENT` is changing. If a crash
 leaves a non-current published snapshot or private staging debris, the next locked storage command
 requires a fully authenticated and accepted schema-v2 `CURRENT`, then removes only non-current
-candidates that independently pass the same checks. Schema-v1, failed, partial, unauthenticated,
+candidates that independently pass the same checks. Failed, partial, unauthenticated,
 unaccepted, and incomplete deletion candidates are preserved with warnings. If no `CURRENT` has
 ever committed, one uniquely accepted schema-v2 candidate is adopted by reconstructing
 authenticated `CURRENT`; multiple accepted candidates are preserved for operator review.
-Use `backup-verify` before an audit, copy, or restore. Schema-v1 backups remain explicitly
-verifiable/restorable and require their historical WAL tar for authentication, but restore ignores
-that external payload because streamed `postgres/pg_wal` is sufficient; v1 is never silently treated as v2.
-`backup-prune` is retired, hidden from the menu, and performs no deletion. Keep independently
+Use `backup-verify` before an audit, copy, or restore. Single-snapshot atomic `CURRENT` rotation handles snapshot replacement automatically; manual snapshot pruning is no longer needed. Keep independently
 verified off-host copies under site policy. OSCAR does not provide point-in-time recovery.
 
 Storage commands are mutually exclusive per deployment. A concurrent backup, verify, restore,
@@ -250,38 +247,29 @@ replaces the selected backup's `VERIFIED` marker and normalizes permissions. It 
 one restorable. An optional live catalog update occurs only after deployment-volume ownership is
 proven.
 
-OSCAR 3.12.2's full storage profile is initialized with a new database and standard configuration.
-An upgrade preserves the old `config.json` and PostgreSQL volume, so it does not silently convert a
-pre-3.11.0 system to the tiered archive or enable PostgreSQL data checksums. Use a fresh deployment
-for the 3.12.0 test systems. Preserve and separately migrate any production history that policy
-requires.
+OSCAR 4.0.0 establishes the clean-start global baseline (`4.0.0 -> 4.x -> 5.x` continual in-place
+upgrades). Early pre-4.0 pilot installations (`3.5`–`3.12`) perform a fresh `oscar init` installation
+onto OSCAR 4.0.0 so PostgreSQL 19.0 + PostGIS 3.7.0 initializes with native versioned
+`PGDATA=/var/lib/postgresql/19/docker`, `--data-checksums`, zero anonymous Docker volumes, and the
+full single-pass `PARQUET_PRIMARY` storage profile. Preserve and separately archive any pre-4.0 pilot
+history that local policy requires.
 
-If a deliberately retained pre-label deployment uses unlabelled Docker volumes, follow the
-one-time `-AdoptLegacyVolumes` (Windows) or `--adopt-legacy-volumes` (Ubuntu) procedure in the
-Administrator Guide. Preserve its `.oscar-volume-adoption` receipt with `.env`, `secrets`, and
-`tls` during later clean-directory upgrades; never use adoption to join unrelated volumes. Run
-upgrades through `oscar.bat` or `oscar.sh`, not a direct `docker compose up`: setup validates the
-exact external named volumes before Compose attaches them and force-recreates every service so no
-container retains a secret/config bind or Compose provenance from the prior extracted release.
-The supported `upgrade` command also stops the application tier and runs the restartable offline
-daily-file lifecycle-index migration from the new image. It reads the retained `config.json`, skips
-when no Daily File Journal module is configured, and creates no new work markers when the journal is
-already indexed. An empty configured journal may receive its metadata. A failure leaves OSCAR
-stopped; restart-safe markers created before the failure are retained so the same upgrade can resume.
-The shared storage lock prevents a backup or restore from racing the stop, migration, or restart.
-Correct the reported storage/permission problem and rerun rather than bypassing the migration.
-The OSCAR container remains `starting` until its HTTP service and all top-level auto-start modules
-are started and every nested lane RPM/camera has completed its startup attempt. Offline devices do
-not prevent access to the Status of Health page; supported setup and storage commands wait only for
-the attempt-complete application-readiness signal before returning.
+Run all future `4.0.0+` upgrades through `oscar.bat` or `oscar.sh` (or the 1-Click Browser GUI
+**Users & Access -> System Update**), never a direct `docker compose up`: setup enforces the
+`>= 4.0.0` upgrade floor, validates the exact external named volumes (`oscar_oscar_state` and
+`oscar_postgres_data`) and `.oscar-storage-root` identities before Compose attaches them, runs any
+future PostgreSQL major-version upgrade side-by-side inside `oscar_postgres_data` with exact
+per-table row-count parity and instant zero-copy rollback on failure, and force-recreates every
+service so no container retains a secret/config bind or Compose provenance from the prior extracted
+release. The shared storage lock prevents a backup or restore from racing the ordered stop
+(`gateway -> oscar`), database check/upgrade, or restart. The OSCAR container remains `starting`
+until its HTTP service and all top-level auto-start modules are started and every nested lane
+RPM/camera has completed its startup attempt. Offline devices do not prevent access to the Status of
+Health page; supported setup and storage commands wait only for the attempt-complete
+application-readiness signal before returning.
 
 Delete the prior extracted release only after health and container-mount verification, and never
-delete a persistent archive, legacy WAL, or backup root preserved by `.env`.
-If verified pre-3.11.0 archive or enabled-backup roots are nonempty and have no root marker, the
-upgrade also requires the separate one-time `-AdoptLegacyStorageRoots` (Windows) or
-`--adopt-legacy-storage-roots` (Ubuntu) switch. It records audited adoption metadata in each archive
-or enabled-backup root; it must never be used to claim foreign data or silence a mismatched existing
-marker. A retained legacy WAL path is not an active storage root and is neither claimed nor adopted.
+delete a persistent archive or backup root preserved by `.env`.
 
 The default deployment uses HTTPS port `443`. Setup maps `oscar.local` on the OSCAR host and prints
 all LAN/Tailscale URLs covered by a newly generated certificate. Other connecting workstations must

@@ -232,10 +232,11 @@ assert_contains '--backup-mode disabled\|single' "$setup_shell_script"
 assert_contains '--backup-dir ABSOLUTE_PATH' "$setup_shell_script"
 assert_contains 'safe absolute path that does not overlap the release or archive roots' "$setup_shell_script"
 assert_contains 'safe absolute path that does not overlap the release or archive roots' "$setup_powershell_script"
-assert_contains 'backup\|backup-verify\|backup-prune\|restore\)' "$shell_script"
+assert_contains 'backup\|backup-verify\|restore\)' "$shell_script"
 assert_contains 'Re-run upgrade with -BackupMode single -BackupDir <safe-absolute-backup-path>' "$powershell_script"
 for backup_policy_script in "$setup_shell_script" "$setup_powershell_script" "$shell_script" "$powershell_script"; do
     assert_not_contains 'secondary[- ]drive|absolute-secondary-drive-path' "$backup_policy_script"
+    assert_not_contains 'backup-prune' "$backup_policy_script"
 done
 write_backup_mode_environment 'OSCAR_BACKUP_MODE=disabled'
 if disabled_backup_error=$(bash -c '
@@ -252,7 +253,6 @@ grep -Fq -- '--backup-mode single --backup-dir <safe-absolute-backup-path>' <<<"
     exit 1
 }
 assert_not_contains '^prune_backups\(\)' "$shell_script"
-assert_contains "backup-prune\) fail 'backup-prune is retired" "$shell_script"
 
 # CURRENT is the authenticated commit point, not a timestamp heuristic. Its
 # HMAC covers exactly the first three newline-terminated lines; the fourth line
@@ -795,13 +795,14 @@ assert_contains '\$fields\[5\] -cnotmatch .\^\[1-9\]\[0-9\]\*\$.' "$powershell_s
 assert_not_contains 'h\.subject_id::numeric BETWEEN g\.min_id AND g\.max_id' "$shell_script"
 assert_not_contains 'h\.subject_id::numeric BETWEEN held_block\.min_id AND held_block\.max_id' "$shell_script"
 assert_not_contains "numeric_subject'::numeric" "$shell_script"
-assert_contains 'assert_deployment_volume_ownership "\$adopt_legacy_volumes"' "$setup_shell_script"
+assert_contains 'assert_deployment_volume_ownership$' "$setup_shell_script"
 assert_contains 'require_upgrade_environment_keys' "$setup_shell_script"
+assert_contains 'assert_upgrade_source_version_supported' "$setup_shell_script"
 assert_contains 'ensure_fresh_init_volumes' "$setup_shell_script"
-assert_contains 'preserve \.oscar-volume-adoption' "$setup_shell_script"
-assert_contains 'normalize_legacy_backup_key_binding' "$setup_shell_script"
+assert_not_contains 'adopt-legacy-volumes|adopt-legacy-storage-roots|\.oscar-volume-adoption|normalize_legacy_backup_key_binding' "$setup_shell_script"
 assert_contains 'require_canonical_credential_bindings' "$setup_shell_script"
-assert_contains 'Initialize-LegacyBackupKeyBinding' "$setup_powershell_script"
+assert_contains 'Assert-UpgradeSourceVersionSupported' "$setup_powershell_script"
+assert_not_contains 'AdoptLegacyVolumes|AdoptLegacyStorageRoots|\.oscar-volume-adoption|Initialize-LegacyBackupKeyBinding' "$setup_powershell_script"
 assert_contains 'Assert-UpgradeableEnvironmentBindings' "$setup_powershell_script"
 assert_contains 'Initialize-FreshDeploymentVolumes' "$setup_powershell_script"
 assert_contains 'docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges' "$setup_shell_script"
@@ -884,42 +885,35 @@ ps_upgrade_state_body=$(awk '
     capture { print }
 ' "$powershell_script")
 [[ $(grep -Fxc '    compose up --detach --force-recreate --no-build --pull never --wait --wait-timeout 240' <<<"$bash_upgrade_state_body") == 1 &&
-   $bash_upgrade_state_body == *'--config /var/lib/oscar/config.json'* &&
-   $bash_upgrade_state_body == *'umask 077'* &&
+   $bash_upgrade_state_body == *'upgrade_postgres_major_if_needed'* &&
    $bash_upgrade_state_body != *--renew-anon-volumes* && $bash_upgrade_state_body != *'compose down'* ]] || {
-    printf 'Bash locked upgrade workflow must use config-aware migration and recreate services without replacing data.\n' >&2
+    printf 'Bash locked upgrade workflow must run PostgreSQL major-upgrade check and recreate services without replacing data.\n' >&2
     exit 1
 }
-[[ $(grep -Fxc "    Invoke-Compose @('up', '--detach', '--force-recreate', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '240')" <<<"$ps_upgrade_state_body") == 1 &&
-   $ps_upgrade_state_body == *'--config /var/lib/oscar/config.json'* &&
-   $ps_upgrade_state_body == *'umask 077'* &&
+[[ $(grep -Fxc "        Invoke-Compose @('up', '--detach', '--force-recreate', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '240')" <<<"$ps_upgrade_state_body") == 1 &&
+   $ps_upgrade_state_body == *'Invoke-PostgresMajorUpgradeIfNeeded'* &&
    $ps_upgrade_state_body != *--renew-anon-volumes* && $ps_upgrade_state_body != *"Invoke-Compose @('down'"* ]] || {
-    printf 'PowerShell locked upgrade workflow must use config-aware migration and recreate services without replacing data.\n' >&2
+    printf 'PowerShell locked upgrade workflow must run PostgreSQL major-upgrade check and recreate services without replacing data.\n' >&2
     exit 1
 }
 assert_contains '^upgrade_persistent_state\(\)' "$shell_script"
 assert_contains '^function Invoke-UpgradePersistentState' "$powershell_script"
-assert_contains 'DailyFileJournalIndexMigration' "$shell_script"
-assert_contains 'DailyFileJournalIndexMigration' "$powershell_script"
+assert_not_contains 'DailyFileJournalIndexMigration' "$shell_script"
+assert_not_contains 'DailyFileJournalIndexMigration' "$powershell_script"
 
 # Execute the real Bash transition function across mocked Docker/Compose
-# boundaries. The ordered stop and config-aware migration must precede the
-# restart, and a migration failure must leave the application stopped.
+# boundaries. Ordered stop and PostgreSQL major-upgrade check must precede
+# restart, and a PG upgrade failure must leave the application stopped.
 bash_upgrade_actions="$test_root/bash-upgrade-state.actions"
 OSCAR_STORAGE_TEST_MODE=1 bash -c '
     storage_script=$1; actions=$2
     set -- help; source "$storage_script" >/dev/null
     oscar_image() { printf "%s" oscar:test; }
     upgrade_postgres_major_if_needed() { printf "pg-upgrade-check\n" >>"$actions"; }
-    docker() { printf "legacy-cleanup\n" >>"$actions"; }
     compose() {
         case "$1 ${2:-}" in
             "stop gateway") printf "stop-gateway\n" >>"$actions" ;;
             "stop oscar") printf "stop-oscar\n" >>"$actions" ;;
-            "run --rm")
-                [[ "$*" == *"--entrypoint sh oscar -eu -c"* && "$*" == *"umask 077"* && "$*" == *"--config /var/lib/oscar/config.json"* ]]
-                printf "migrate\n" >>"$actions"
-                ;;
             "config --quiet") printf "config\n" >>"$actions" ;;
             "up --detach")
                 [[ "$*" == *"--force-recreate"* && "$*" != *"--renew-anon-volumes"* ]]
@@ -930,7 +924,7 @@ OSCAR_STORAGE_TEST_MODE=1 bash -c '
     }
     upgrade_persistent_state >/dev/null
 ' _ "$shell_script" "$bash_upgrade_actions"
-printf 'stop-gateway\nstop-oscar\nlegacy-cleanup\nmigrate\npg-upgrade-check\nconfig\nstart\n' >"$test_root/bash-upgrade-state.expected"
+printf 'stop-gateway\nstop-oscar\npg-upgrade-check\nconfig\nstart\n' >"$test_root/bash-upgrade-state.expected"
 cmp -s "$test_root/bash-upgrade-state.expected" "$bash_upgrade_actions" || {
     printf 'Bash locked upgrade transition ordering is incorrect.\n' >&2
     exit 1
@@ -940,24 +934,22 @@ if OSCAR_STORAGE_TEST_MODE=1 bash -c '
     storage_script=$1; actions=$2
     set -- help; source "$storage_script" >/dev/null
     oscar_image() { printf "%s" oscar:test; }
-    upgrade_postgres_major_if_needed() { printf "pg-upgrade-check\n" >>"$actions"; }
-    docker() { printf "legacy-cleanup\n" >>"$actions"; }
+    upgrade_postgres_major_if_needed() { printf "pg-upgrade-failed\n" >>"$actions"; return 42; }
     compose() {
         case "$1 ${2:-}" in
             "stop gateway") printf "stop-gateway\n" >>"$actions" ;;
             "stop oscar") printf "stop-oscar\n" >>"$actions" ;;
-            "run --rm") printf "migration-failed\n" >>"$actions"; return 42 ;;
             "up --detach") printf "UNSAFE-START\n" >>"$actions" ;;
             *) return 91 ;;
         esac
     }
     upgrade_persistent_state >/dev/null
 ' _ "$shell_script" "$bash_upgrade_failure_actions" >/dev/null 2>&1; then
-    printf 'Bash locked upgrade transition ignored migration failure.\n' >&2
+    printf 'Bash locked upgrade transition ignored PostgreSQL upgrade failure.\n' >&2
     exit 1
 fi
 if grep -Fq 'UNSAFE-START' "$bash_upgrade_failure_actions"; then
-    printf 'Bash locked upgrade transition restarted after migration failure.\n' >&2
+    printf 'Bash locked upgrade transition restarted after PostgreSQL upgrade failure.\n' >&2
     exit 1
 fi
 
@@ -1082,79 +1074,82 @@ if [[ $compose_volume_block != "$expected_compose_volume_block" ]]; then
     exit 1
 fi
 
-# A real pre-3.11.0 deployment does not have the backup-key binding. Upgrade may
-# add only that missing canonical binding; custom, duplicate, and current-release
-# omissions remain hard failures under the strict credential-binding validator.
-write_391_env_fixture() {
-    local destination=$1
-    cat >"$destination" <<'EOF'
-OSCAR_VERSION=3.9.1
-OSCAR_POSTGIS_VERSION=16-3.5
+# OSCAR 4.0.0+ clean-start upgrade floor: pre-4.0 deployments (3.5.0, 3.8.0,
+# 3.9.1, 3.12.2) MUST be rejected fail-closed with clean-install guidance, while
+# 4.0.0+ deployments (4.0.0, 4.1.0, 5.0.0) pass upgrade preflight cleanly.
+write_40_env_fixture() {
+    local destination=$1 version=$2
+    cat >"$destination" <<EOF
+OSCAR_VERSION=$version
+OSCAR_DEPLOYMENT_ID=12345678-1234-4234-8234-123456789abc
 OSCAR_POSTGIS_PLATFORM=linux/amd64
 OSCAR_HTTPS_PORT=443
 OSCAR_HOSTNAME=oscar.local
 OSCAR_SECRETS_DIR=./secrets
 OSCAR_TLS_DIR=./tls
-OSCAR_JAVA_OPTS=-Xms1g -Xmx6g -Xss256k -XX:ReservedCodeCacheSize=512m -XX:+UseG1GC -XX:+HeapDumpOnOutOfMemoryError
+OSCAR_BACKUP_MODE=single
+OSCAR_BACKUP_KEY_FILE=./secrets/backup-key.txt
+OSCAR_ARCHIVE_DIR=/var/tmp/oscar-storage/archive
+OSCAR_BACKUP_DIR=/var/tmp/oscar-storage/backups
 EOF
 }
 
-legacy_binding_bash="$test_root/legacy-binding-bash"
-legacy_custom_bash="$test_root/legacy-binding-custom-bash"
-legacy_duplicate_bash="$test_root/legacy-binding-duplicate-bash"
-current_missing_bash="$test_root/current-binding-missing-bash"
-mkdir -p "$legacy_binding_bash" "$legacy_custom_bash" "$legacy_duplicate_bash" "$current_missing_bash"
-write_391_env_fixture "$legacy_binding_bash/.env"
-write_391_env_fixture "$legacy_custom_bash/.env"
-write_391_env_fixture "$legacy_duplicate_bash/.env"
-write_391_env_fixture "$current_missing_bash/.env"
-printf 'OSCAR_BACKUP_KEY_FILE=/source/keys/backup-key.txt\n' >>"$legacy_custom_bash/.env"
-printf 'OSCAR_BACKUP_KEY_FILE=./secrets/backup-key.txt\nOSCAR_BACKUP_KEY_FILE=./secrets/backup-key.txt\n' >>"$legacy_duplicate_bash/.env"
-sed -i.bak 's/^OSCAR_VERSION=3\.9\.1$/OSCAR_VERSION=3.11.0/' "$current_missing_bash/.env"
-rm -f "$current_missing_bash/.env.bak"
+upgrade_floor_bash="$test_root/upgrade-floor-bash"
+mkdir -p "$upgrade_floor_bash"
+printf 'OSCAR_VERSION=4.0.0\n' >"$upgrade_floor_bash/.env.example"
+for pre40_ver in 3.5.0 3.8.0 3.9.1 3.11.15 3.12.2; do
+    write_40_env_fixture "$upgrade_floor_bash/.env" "$pre40_ver"
+    if pre40_err=$(bash -c '
+        setup_script=$1; fixture=$2
+        set -- help; source "$setup_script" >/dev/null
+        script_dir=$fixture
+        assert_upgrade_source_version_supported
+    ' _ "$setup_shell_script" "$upgrade_floor_bash" 2>&1); then
+        printf 'Bash upgrade floor failed to reject pre-4.0 release %s.\n' "$pre40_ver" >&2
+        exit 1
+    fi
+    grep -Fq 'OSCAR 4.0.0 or newer' <<<"$pre40_err" || {
+        printf 'Bash pre-4.0 rejection message lacked clean-install guidance for %s: %s\n' "$pre40_ver" "$pre40_err" >&2
+        exit 1
+    }
+done
+for ok40_ver in 4.0.0 4.1.2 5.0.0; do
+    write_40_env_fixture "$upgrade_floor_bash/.env" "$ok40_ver"
+    bash -c '
+        setup_script=$1; fixture=$2
+        set -- help; source "$setup_script" >/dev/null
+        script_dir=$fixture
+        assert_upgrade_source_version_supported
+    ' _ "$setup_shell_script" "$upgrade_floor_bash" >/dev/null
+done
 
-bash -c '
-    setup_script=$1; fixture=$2
-    set -- help
-    source "$setup_script" >/dev/null
-    script_dir=$fixture
-    normalize_backup_mode_for_upgrade
-    normalize_legacy_backup_key_binding
-    require_canonical_credential_bindings
-' _ "$setup_shell_script" "$legacy_binding_bash" >/dev/null
-[[ $(grep -Fxc 'OSCAR_BACKUP_KEY_FILE=./secrets/backup-key.txt' "$legacy_binding_bash/.env") == 1 ]] || {
-    printf 'Bash upgrade did not add exactly one canonical backup-key binding to a 3.9.1 environment.\n' >&2
-    exit 1
-}
-
-for unsafe_fixture in "$legacy_custom_bash" "$legacy_duplicate_bash" "$current_missing_bash"; do
+# Custom, duplicate, or missing canonical credential bindings remain hard failures.
+for bad_binding_case in custom duplicate missing; do
+    bad_dir="$test_root/bad-binding-$bad_binding_case-bash"
+    mkdir -p "$bad_dir"
+    write_40_env_fixture "$bad_dir/.env" 4.0.0
+    case $bad_binding_case in
+        custom) sed -i.bak 's|^OSCAR_BACKUP_KEY_FILE=.*|OSCAR_BACKUP_KEY_FILE=/source/keys/backup-key.txt|' "$bad_dir/.env" ;;
+        duplicate) printf 'OSCAR_BACKUP_KEY_FILE=./secrets/backup-key.txt\n' >>"$bad_dir/.env" ;;
+        missing) sed -i.bak '/^OSCAR_BACKUP_KEY_FILE=/d' "$bad_dir/.env" ;;
+    esac
+    rm -f "$bad_dir/.env.bak"
     if bash -c '
         setup_script=$1; fixture=$2
-        set -- help
-        source "$setup_script" >/dev/null
+        set -- help; source "$setup_script" >/dev/null
         script_dir=$fixture
-        normalize_backup_mode_for_upgrade
-        normalize_legacy_backup_key_binding
         require_canonical_credential_bindings
-    ' _ "$setup_shell_script" "$unsafe_fixture" >/dev/null 2>&1; then
-        printf 'Bash upgrade accepted an unsafe or non-legacy backup-key binding fixture: %s\n' "$unsafe_fixture" >&2
+    ' _ "$setup_shell_script" "$bad_dir" >/dev/null 2>&1; then
+        printf 'Bash accepted unsafe credential binding case: %s\n' "$bad_binding_case" >&2
         exit 1
     fi
 done
-[[ $(grep -Fxc 'OSCAR_BACKUP_KEY_FILE=/source/keys/backup-key.txt' "$legacy_custom_bash/.env") == 1 &&
-   $(grep -Fc 'OSCAR_BACKUP_KEY_FILE=' "$legacy_duplicate_bash/.env") == 2 &&
-   $(grep -Fc 'OSCAR_BACKUP_KEY_FILE=' "$current_missing_bash/.env" || true) == 0 ]] || {
-    printf 'Bash legacy normalization overwrote, collapsed, or inserted a forbidden backup-key binding.\n' >&2
-    exit 1
-}
 
-# Exercise the actual normalization order for a real 3.9.1 environment: the
-# preliminary validator accepts absent new-schema keys, explicit adoption adds
-# the deployment identity, storage initialization adds all three roots, and the
-# strict validator then accepts the resulting 3.11.0 schema.
-legacy_upgrade_path_bash="$test_root/legacy-upgrade-path-bash"
-mkdir -p "$legacy_upgrade_path_bash"
-write_391_env_fixture "$legacy_upgrade_path_bash/.env"
+# Full 4.0.0 -> 4.1.0 forward upgrade environment normalization passes cleanly.
+forward_upgrade_bash="$test_root/forward-upgrade-path-bash"
+mkdir -p "$forward_upgrade_bash"
+printf 'OSCAR_VERSION=4.1.0\n' >"$forward_upgrade_bash/.env.example"
+write_40_env_fixture "$forward_upgrade_bash/.env" 4.0.0
 bash -c '
     setup_script=$1; fixture=$2
     set -- help
@@ -1162,43 +1157,40 @@ bash -c '
     script_dir=$fixture
     docker() {
         if [[ $1 == volume && $2 == inspect && ${3:-} == --format ]]; then
-            case $4 in
-                *CreatedAt*) [[ $5 == oscar_oscar_state ]] && printf "2026-01-01T00:00:00Z" || printf "2026-01-02T00:00:00Z" ;;
-                *) printf "<no value>" ;;
-            esac
+            printf "12345678-1234-4234-8234-123456789abc"
             return 0
         fi
         [[ $1 == volume && $2 == inspect ]]
     }
     require_upgrade_environment_keys
+    assert_upgrade_source_version_supported
     normalize_backup_mode_for_upgrade
-    normalize_legacy_backup_key_binding
     require_canonical_credential_bindings
-    assert_deployment_volume_ownership true
+    assert_deployment_volume_ownership
     configure_storage_paths
     require_unique_literal_environment_keys
-    set_env_value OSCAR_VERSION 3.11.0
+    set_env_value OSCAR_VERSION 4.1.0
     require_managed_environment_bindings
-' _ "$setup_shell_script" "$legacy_upgrade_path_bash" >/dev/null
+' _ "$setup_shell_script" "$forward_upgrade_bash" >/dev/null
 for binding in OSCAR_VERSION OSCAR_DEPLOYMENT_ID OSCAR_ARCHIVE_DIR OSCAR_BACKUP_MODE OSCAR_BACKUP_DIR; do
-    [[ $(grep -c "^${binding}=" "$legacy_upgrade_path_bash/.env") == 1 ]] || {
-        printf 'Bash legacy upgrade did not normalize exactly one %s binding.\n' "$binding" >&2
+    [[ $(grep -c "^${binding}=" "$forward_upgrade_bash/.env") == 1 ]] || {
+        printf 'Bash 4.x forward upgrade did not preserve exactly one %s binding.\n' "$binding" >&2
         exit 1
     }
 done
 
-legacy_duplicate_root_bash="$test_root/legacy-duplicate-root-bash"
-mkdir -p "$legacy_duplicate_root_bash"
-write_391_env_fixture "$legacy_duplicate_root_bash/.env"
-printf 'OSCAR_ARCHIVE_DIR=/one\nOSCAR_ARCHIVE_DIR=/two\n' >>"$legacy_duplicate_root_bash/.env"
+duplicate_root_bash="$test_root/duplicate-root-bash"
+mkdir -p "$duplicate_root_bash"
+write_40_env_fixture "$duplicate_root_bash/.env" 4.0.0
+printf 'OSCAR_ARCHIVE_DIR=/one\nOSCAR_ARCHIVE_DIR=/two\n' >>"$duplicate_root_bash/.env"
 if bash -c '
     setup_script=$1; fixture=$2
     set -- help
     source "$setup_script" >/dev/null
     script_dir=$fixture
     require_upgrade_environment_keys
-' _ "$setup_shell_script" "$legacy_duplicate_root_bash" >/dev/null 2>&1; then
-    printf 'Bash preliminary upgrade validation accepted duplicate optional storage bindings.\n' >&2
+' _ "$setup_shell_script" "$duplicate_root_bash" >/dev/null 2>&1; then
+    printf 'Bash preliminary upgrade validation accepted duplicate storage bindings.\n' >&2
     exit 1
 fi
 
@@ -1390,39 +1382,22 @@ for volume_case in missing mixed legacy; do
     fi
 done
 
-# Explicit legacy adoption records both immutable creation identities; the
-# receipt works on later runs and fails if either volume identity changes.
-rm -f "$volume_fixture/.oscar-volume-adoption"
-bash -c '
+# Unlabelled volumes MUST be rejected fail-closed in OSCAR 4.0.0+.
+if bash -c '
     setup_script=$1; fixture=$2
     set -- help
     source "$setup_script" >/dev/null
     script_dir=$fixture
-    mock_state_created=2026-01-01T00:00:00Z
-    mock_postgres_created=2026-01-02T00:00:00Z
     docker() {
         if [[ $1 == volume && $2 == inspect && ${3:-} != --format ]]; then return 0; fi
-        if [[ $1 == volume && $2 == inspect && ${3:-} == --format ]]; then
-            case $4 in
-                *CreatedAt*) [[ $5 == oscar_oscar_state ]] && printf "%s" "$mock_state_created" || printf "%s" "$mock_postgres_created" ;;
-                *) printf "<no value>" ;;
-            esac
-            return 0
-        fi
+        if [[ $1 == volume && $2 == inspect && ${3:-} == --format ]]; then printf "<no value>"; return 0; fi
         return 1
     }
-    assert_deployment_volume_ownership true
-    [[ -f $fixture/.oscar-volume-adoption && ! -L $fixture/.oscar-volume-adoption ]]
-    assert_deployment_volume_ownership false
-    mock_postgres_created=2026-01-03T00:00:00Z
-    if validate_volume_adoption_receipt "$(get_env_value OSCAR_DEPLOYMENT_ID)"; then
-        exit 42
-    fi
-' _ "$setup_shell_script" "$volume_fixture"
-[[ -f $volume_fixture/.oscar-volume-adoption ]] || {
-    printf 'Bash legacy-volume adoption did not create its audit receipt.\n' >&2
+    assert_deployment_volume_ownership
+' _ "$setup_shell_script" "$volume_fixture" >/dev/null 2>&1; then
+    printf 'Bash accepted unlabelled legacy volumes under OSCAR 4.0.0+.\n' >&2
     exit 1
-}
+fi
 
 # Storage administration is intentionally destructive. Prove that its path
 # guard rejects a filesystem root, nested managed roots, and symlinked path
@@ -1466,15 +1441,13 @@ if bash -c '
     exit 1
 fi
 
-# Root identities are deployment- and kind-bound, durably created without
-# replacing an existing name, and explicit adoption is required for nonempty
-# legacy storage. Numeric service groups are mocked because this suite is also
-# run by an unprivileged macOS release builder.
+# Root identities are deployment- and kind-bound and durably created without
+# replacing an existing name. Nonempty unclaimed roots are rejected fail-closed.
+# Numeric service groups are mocked because this suite is also run unprivileged.
 identity_fixture="$test_root/root-identity-bash"
 identity_release="$identity_fixture/release"
 identity_roots="$identity_fixture/roots"
 mkdir -p "$identity_release" "$identity_roots/archive" "$identity_roots/backups" "$identity_roots/wal"
-printf 'legacy archive payload\n' >"$identity_roots/archive/existing.parquet"
 printf 'OSCAR_DEPLOYMENT_ID=%s\nOSCAR_BACKUP_MODE=single\n' "$deployment_id" >"$identity_release/.env"
 bash -c '
     storage_script=$1; release_root=$2; roots=$3
@@ -1494,7 +1467,7 @@ bash -c '
             *) command stat -f %g "$1" ;;
         esac
     }
-    prepare_storage_directories --adopt-existing
+    prepare_storage_directories
 ' _ "$shell_script" "$identity_release" "$identity_roots" >/dev/null
 
 [[ $(wc -l <"$identity_roots/archive/.oscar-storage-root" | tr -d '[:space:]') == 8 &&
@@ -1502,9 +1475,9 @@ bash -c '
    $(grep -Fxc 'version=1' "$identity_roots/archive/.oscar-storage-root") == 1 &&
    $(grep -Fxc "deployment_id=$deployment_id" "$identity_roots/archive/.oscar-storage-root") == 1 &&
    $(grep -Fxc 'root_kind=archive' "$identity_roots/archive/.oscar-storage-root") == 1 &&
-   $(grep -Fxc 'adoption=explicit-existing' "$identity_roots/archive/.oscar-storage-root") == 1 &&
+   $(grep -Fxc 'adoption=new' "$identity_roots/archive/.oscar-storage-root") == 1 &&
    $(grep -Fxc 'adoption=new' "$identity_roots/backups/.oscar-storage-root") == 1 ]] || {
-    printf 'Bash storage-root identities do not contain the exact version-1/adoption schema.\n' >&2
+    printf 'Bash storage-root identities do not contain the exact version-1 schema.\n' >&2
     exit 1
 }
 archive_root_mode=$(portable_mode "$identity_roots/archive")
@@ -3898,9 +3871,10 @@ if command -v pwsh >/dev/null 2>&1; then
                 if ($_.Exception.Message -eq "PowerShell implicitly adopted a nonempty unclaimed storage root") { throw }
             }
             if (Test-Path -LiteralPath (Join-Path $ArchiveDirectory ".oscar-storage-root")) {
-                throw "PowerShell partially claimed roots before rejecting implicit adoption"
+                throw "PowerShell partially claimed roots before rejecting nonempty unclaimed storage"
             }
-            Initialize-StorageDirectories -AdoptExisting
+            Remove-Item -LiteralPath (Join-Path $ArchiveDirectory "legacy-object") -Force
+            Initialize-StorageDirectories
             $archiveMarker = Join-Path $ArchiveDirectory ".oscar-storage-root"
             $backupMarker = Join-Path $BackupDirectory ".oscar-storage-root"
             $archiveLines = @([IO.File]::ReadAllLines($archiveMarker))
@@ -3909,9 +3883,9 @@ if command -v pwsh >/dev/null 2>&1; then
                 @($archiveLines | Where-Object { $_ -ceq "version=1" }).Count -ne 1 -or
                 @($archiveLines | Where-Object { $_ -ceq "deployment_id=$deployment" }).Count -ne 1 -or
                 @($archiveLines | Where-Object { $_ -ceq "root_kind=archive" }).Count -ne 1 -or
-                @($archiveLines | Where-Object { $_ -ceq "adoption=explicit-existing" }).Count -ne 1 -or
+                @($archiveLines | Where-Object { $_ -ceq "adoption=new" }).Count -ne 1 -or
                 @([IO.File]::ReadAllLines($backupMarker) | Where-Object { $_ -ceq "adoption=new" }).Count -ne 1) {
-                throw "PowerShell storage-root identities do not have the exact version-1/adoption schema"
+                throw "PowerShell storage-root identities do not have the exact version-1 schema"
             }
             Assert-StorageRootIdentities
             $validMarker = [IO.File]::ReadAllText($archiveMarker)
@@ -3999,16 +3973,6 @@ if command -v pwsh >/dev/null 2>&1; then
                 throw "PowerShell failed archive export did not resume OSCAR and remove its fresh partial"
             }
 
-            function Assert-BackupModeEnabled {}
-            try {
-                Remove-ExpiredBackups 2
-                throw "PowerShell accepted the retired backup-prune operation"
-            } catch {
-                if ($_.Exception.Message -eq "PowerShell accepted the retired backup-prune operation") { throw }
-                if ($_.Exception.Message -notlike "*backup-prune is retired*") {
-                    throw "PowerShell backup-prune retirement guidance changed unexpectedly"
-                }
-            }
             exit 0
         '
 
@@ -4265,16 +4229,17 @@ if command -v pwsh >/dev/null 2>&1; then
             }
 
             $ScriptRoot = $env:LEGACY_BINDING_FIXTURE
-            [void](Initialize-UpgradeBackupMode)
-            Initialize-LegacyBackupKeyBinding
-            Assert-CanonicalCredentialBindings
-            $matches = @([IO.File]::ReadAllLines((Join-Path $ScriptRoot ".env")) |
-                Where-Object { $_ -ceq "OSCAR_BACKUP_KEY_FILE=./secrets/backup-key.txt" })
-            if ($matches.Count -ne 1) { throw "PowerShell did not add exactly one canonical legacy backup-key binding" }
+            [IO.File]::WriteAllText((Join-Path $ScriptRoot ".env.example"), "OSCAR_VERSION=4.0.0`n", $Utf8NoBom)
+            try {
+                Assert-UpgradeSourceVersionSupported
+                throw "UNEXPECTED-SUCCESS:pre-4.0 upgrade floor"
+            } catch {
+                if ($_.Exception.Message -eq "UNEXPECTED-SUCCESS:pre-4.0 upgrade floor") { throw }
+                if (-not $_.Exception.Message.Contains("OSCAR 4.0.0 or newer")) { throw }
+            }
 
             $ScriptRoot = $env:LEGACY_CUSTOM_FIXTURE
             [void](Initialize-UpgradeBackupMode)
-            Initialize-LegacyBackupKeyBinding
             Expect-BindingFailure "custom backup-key binding"
             $matches = @([IO.File]::ReadAllLines((Join-Path $ScriptRoot ".env")) |
                 Where-Object { $_ -ceq "OSCAR_BACKUP_KEY_FILE=C:\source\keys\backup-key.txt" })
@@ -4282,7 +4247,6 @@ if command -v pwsh >/dev/null 2>&1; then
 
             $ScriptRoot = $env:LEGACY_DUPLICATE_FIXTURE
             [void](Initialize-UpgradeBackupMode)
-            Initialize-LegacyBackupKeyBinding
             Expect-BindingFailure "duplicate backup-key bindings"
             $matches = @([IO.File]::ReadAllLines((Join-Path $ScriptRoot ".env")) |
                 Where-Object { $_ -match "^OSCAR_BACKUP_KEY_FILE=" })
@@ -4290,7 +4254,6 @@ if command -v pwsh >/dev/null 2>&1; then
 
             $ScriptRoot = $env:CURRENT_MISSING_FIXTURE
             [void](Initialize-UpgradeBackupMode)
-            Initialize-LegacyBackupKeyBinding
             Expect-BindingFailure "current release missing backup-key binding"
             $matches = @([IO.File]::ReadAllLines((Join-Path $ScriptRoot ".env")) |
                 Where-Object { $_ -match "^OSCAR_BACKUP_KEY_FILE=" })
@@ -4304,27 +4267,25 @@ if command -v pwsh >/dev/null 2>&1; then
             $ErrorActionPreference = "Stop"
             . $env:STORAGE_SETUP_PATH -Command help *> $null
             $ScriptRoot = $env:LEGACY_UPGRADE_FIXTURE
+            [IO.File]::WriteAllText((Join-Path $ScriptRoot ".env.example"), "OSCAR_VERSION=4.1.0`n", $Utf8NoBom)
+            Set-EnvValue "OSCAR_VERSION" "4.0.0"
+            Set-EnvValue "OSCAR_DEPLOYMENT_ID" "12345678-1234-4234-8234-123456789abc"
+            Set-EnvValue "OSCAR_BACKUP_KEY_FILE" "./secrets/backup-key.txt"
             Assert-UpgradeableEnvironmentBindings
+            Assert-UpgradeSourceVersionSupported
             [void](Initialize-UpgradeBackupMode)
-            Initialize-LegacyBackupKeyBinding
             Assert-CanonicalCredentialBindings
             function Invoke-ExternalProbe([scriptblock]$Action) { return $true }
-            function Get-VolumeDeploymentLabel([string]$Volume) { return "" }
-            function Get-DockerOutput([string[]]$Arguments) {
-                $volume = $Arguments[-1]
-                $created = if ($volume -ceq "oscar_oscar_state") { "2026-01-01T00:00:00Z" } else { "2026-01-02T00:00:00Z" }
-                $record = [pscustomobject]@{ Name = $volume; CreatedAt = $created; Labels = $null }
-                return ConvertTo-Json -InputObject @($record) -Compress
-            }
-            Assert-DeploymentVolumeOwnership $true
+            function Get-VolumeDeploymentLabel([string]$Volume) { return "12345678-1234-4234-8234-123456789abc" }
+            Assert-DeploymentVolumeOwnership
             Initialize-StoragePaths
             Assert-UniqueLiteralEnvironmentKeys
-            Set-EnvValue "OSCAR_VERSION" "3.11.0"
+            Set-EnvValue "OSCAR_VERSION" "4.1.0"
             Assert-ManagedEnvironmentBindings
             $lines = [IO.File]::ReadAllLines((Join-Path $ScriptRoot ".env"))
             foreach ($name in @("OSCAR_VERSION", "OSCAR_DEPLOYMENT_ID", "OSCAR_ARCHIVE_DIR", "OSCAR_BACKUP_MODE", "OSCAR_BACKUP_DIR")) {
                 if (@($lines | Where-Object { $_.StartsWith("$name=", [StringComparison]::Ordinal) }).Count -ne 1) {
-                    throw "PowerShell legacy upgrade did not normalize exactly one $name binding"
+                    throw "PowerShell forward upgrade did not preserve exactly one $name binding"
                 }
             }
 
@@ -4376,7 +4337,7 @@ if command -v pwsh >/dev/null 2>&1; then
                 $global:LASTEXITCODE = 1
             }
             Initialize-FreshDeploymentVolumes
-            Assert-DeploymentVolumeOwnership $false
+            Assert-DeploymentVolumeOwnership
             Initialize-FreshDeploymentVolumes
             if (-not $script:Volumes.ContainsKey("oscar_oscar_state") -or -not $script:Volumes.ContainsKey("oscar_postgres_data")) {
                 throw "PowerShell skip-start initialization did not create both labelled named volumes"
@@ -4405,32 +4366,17 @@ if command -v pwsh >/dev/null 2>&1; then
                 if ($Volume -ceq "oscar_oscar_state") { return $script:MockStateLabel }
                 return $script:MockPostgresLabel
             }
-            Assert-DeploymentVolumeOwnership $false
+            Assert-DeploymentVolumeOwnership
 
             $script:MockPostgresLabel = "87654321-4321-4321-8321-cba987654321"
-            Expect-Failure { Assert-DeploymentVolumeOwnership $false } "mixed volume labels"
+            Expect-Failure { Assert-DeploymentVolumeOwnership } "mixed volume labels"
 
             function Invoke-ExternalProbe([scriptblock]$Action) { return $false }
-            Expect-Failure { Assert-DeploymentVolumeOwnership $false } "missing volume"
+            Expect-Failure { Assert-DeploymentVolumeOwnership } "missing volume"
 
             function Invoke-ExternalProbe([scriptblock]$Action) { return $true }
             $script:MockStateLabel = ""; $script:MockPostgresLabel = ""
-            Expect-Failure { Assert-DeploymentVolumeOwnership $false } "unacknowledged legacy volumes"
-
-            $script:MockStateCreated = "2026-01-01T00:00:00Z"
-            $script:MockPostgresCreated = "2026-01-02T00:00:00Z"
-            function Get-DockerOutput([string[]]$Arguments) {
-                $volume = $Arguments[-1]
-                $created = if ($volume -ceq "oscar_oscar_state") { $script:MockStateCreated } else { $script:MockPostgresCreated }
-                $record = [pscustomobject]@{ Name = $volume; CreatedAt = $created; Labels = $null }
-                return ConvertTo-Json -InputObject @($record) -Compress
-            }
-            Assert-DeploymentVolumeOwnership $true
-            $receipt = Join-Path $ScriptRoot ".oscar-volume-adoption"
-            if (-not (Test-Path -LiteralPath $receipt -PathType Leaf)) { throw "PowerShell legacy adoption did not create its receipt" }
-            Assert-DeploymentVolumeOwnership $false
-            $script:MockPostgresCreated = "2026-01-03T00:00:00Z"
-            if (Test-VolumeAdoptionReceipt $deployment) { throw "PowerShell adoption receipt accepted a changed volume creation identity" }
+            Expect-Failure { Assert-DeploymentVolumeOwnership } "unlabelled legacy volumes"
         '
 
     ps_lock_root="$test_root/ps-lock"
@@ -4590,8 +4536,7 @@ for operation in \
         exit 1
     }
 done
-assert_contains 'Assert-DeploymentVolumeOwnership \(\[bool\]\$AdoptLegacyVolumes\)' "$setup_powershell_script"
-assert_contains 'preserve \.oscar-volume-adoption' "$setup_powershell_script"
+assert_contains 'Assert-DeploymentVolumeOwnership$' "$setup_powershell_script"
 assert_contains 'Assert-CanonicalCredentialBindings' "$setup_powershell_script"
 
 bash_restore_decrypt=$(grep -n "openssl enc -d .*tar -C /restore" "$shell_script" | tail -n 1 | cut -d: -f1)
@@ -4942,14 +4887,14 @@ grep -Fq 'eclipse-temurin:25.0.5.1_2-jre-resolute@sha256:' "$repo_root/dist/rele
     exit 1
 }
 
-# Verify PostgreSQL 19 + PostGIS 3.7 image pin, PGDATA ownership preservation, retired tiger removal,
-# anonymous-volume tmpfs guard, and rollback-safe major-upgrade contract (idempotent no-op + fail-closed downgrade).
+# Verify PostgreSQL 19 + PostGIS 3.7 native versioned PGDATA layout, retired tiger removal,
+# gateway MQTT WebSocket unbuffered routing, and side-by-side major-upgrade guards.
 grep -Fq 'FROM postgis/postgis:19-3.7@sha256:' "$repo_root/dist/release/postgis/Dockerfile" || {
     printf 'Expected postgis/postgis:19-3.7 digest pin in dist/release/postgis/Dockerfile.\n' >&2
     exit 1
 }
-grep -Fq 'ENV PGDATA=/var/lib/postgresql/data' "$repo_root/dist/release/postgis/Dockerfile" || {
-    printf 'Expected explicit PGDATA=/var/lib/postgresql/data in dist/release/postgis/Dockerfile.\n' >&2
+grep -Fq 'ENV PGDATA=/var/lib/postgresql/19/docker' "$repo_root/dist/release/postgis/Dockerfile" || {
+    printf 'Expected native versioned PGDATA=/var/lib/postgresql/19/docker in dist/release/postgis/Dockerfile.\n' >&2
     exit 1
 }
 grep -Fq '/usr/local/bin/oscar-upgrade-pg-cluster' "$repo_root/dist/release/postgis/Dockerfile" || {
@@ -4960,8 +4905,18 @@ if grep -Fq 'postgis_tiger_geocoder' "$repo_root/dist/release/postgis/init-exten
     printf 'Retired postgis_tiger_geocoder must not appear in dist/release/postgis/init-extensions.sql.\n' >&2
     exit 1
 fi
-grep -Fq '/var/lib/postgresql:rw,noexec,nosuid,nodev,size=1m,mode=0755,uid=999,gid=999' "$repo_root/dist/release/compose.yaml" || {
-    printf 'Expected /var/lib/postgresql tmpfs guard in dist/release/compose.yaml to prevent anonymous PG 18+/19+ volumes.\n' >&2
+grep -Fq -- '- postgres_data:/var/lib/postgresql' "$repo_root/dist/release/compose.yaml" || {
+    printf 'Expected native postgres_data:/var/lib/postgresql mount in dist/release/compose.yaml.\n' >&2
+    exit 1
+}
+if grep -Fq 'postgres_data:/var/lib/postgresql/data' "$repo_root/dist/release/compose.yaml" ||
+   grep -Fq '/var/lib/postgresql:rw,noexec,nosuid,nodev' "$repo_root/dist/release/compose.yaml"; then
+    printf 'Legacy flat PGDATA mount or tmpfs mask must not remain in dist/release/compose.yaml.\n' >&2
+    exit 1
+fi
+grep -Fq 'location ^~ /sensorhub/mqtt' "$repo_root/dist/release/docker/gateway/default.conf" &&
+grep -Fq 'keepalive 128;' "$repo_root/dist/release/docker/gateway/default.conf" || {
+    printf 'Expected unbuffered /sensorhub/mqtt WebSocket location and keepalive 128 in gateway default.conf.\n' >&2
     exit 1
 }
 (
@@ -4973,10 +4928,15 @@ grep -Fq '/var/lib/postgresql:rw,noexec,nosuid,nodev,size=1m,mode=0755,uid=999,g
     postgres_image_major_version() { printf '19'; }
     postgres_volume_major_version() { printf '19'; }
     upgrade_postgres_major_if_needed >/dev/null
-    [[ -z $pg_upgrade_backup_volume ]]
+    [[ -z $pg_upgrade_source_major && -z $pg_upgrade_stage_volume ]]
     postgres_volume_major_version() { printf '20'; }
     if ( upgrade_postgres_major_if_needed >/dev/null 2>&1 ); then
         printf 'Expected upgrade_postgres_major_if_needed to fail closed on downgrade (20 -> 19).\n' >&2
+        exit 1
+    fi
+    postgres_volume_major_version() { printf 'LEGACY_FLAT_LAYOUT'; }
+    if ( upgrade_postgres_major_if_needed >/dev/null 2>&1 ); then
+        printf 'Expected upgrade_postgres_major_if_needed to fail closed on pre-4.0 flat PGDATA layout.\n' >&2
         exit 1
     fi
 )

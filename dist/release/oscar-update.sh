@@ -63,12 +63,22 @@ json_escape() {
     printf '%s' "$s"
 }
 
-validate_semver_311() {
+validate_semver_format() {
     local v=${1:-}
     [[ $v =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]] || fail "Invalid release version format: $v"
-    local major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
-    if (( major < 3 || (major == 3 && minor < 11) )); then
-        fail "In-place system update requires OSCAR 3.11.0 or newer (received $v)."
+}
+
+is_semver_40() {
+    local v=${1:-}
+    [[ $v =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]] || return 1
+    (( BASH_REMATCH[1] >= 4 ))
+}
+
+validate_semver_40() {
+    local v=${1:-}
+    validate_semver_format "$v"
+    if ! is_semver_40 "$v"; then
+        fail "In-place system update requires OSCAR 4.0.0 or newer (received $v)."
     fi
 }
 
@@ -234,12 +244,12 @@ discover_latest_github_release() {
 
     local headers loc
     headers=$(curl -sI --connect-timeout 8 --max-time 15 \
-        -A "OSCAR-SystemUpdater/3.11" \
+        -A "OSCAR-SystemUpdater/4.0" \
         "${github_base}/releases/latest" 2>/dev/null || true)
     loc=$(printf '%s\n' "$headers" | awk 'tolower($1) == "location:" { sub(/^[^:]+:[[:space:]]*/, ""); gsub(/\r/, ""); print; exit }')
     if [[ -z $loc ]]; then
         headers=$(curl -sD - -o /dev/null --connect-timeout 8 --max-time 15 \
-            -A "OSCAR-SystemUpdater/3.11" \
+            -A "OSCAR-SystemUpdater/4.0" \
             "${github_base}/releases/latest" 2>/dev/null || true)
         loc=$(printf '%s\n' "$headers" | awk 'tolower($1) == "location:" { sub(/^[^:]+:[[:space:]]*/, ""); gsub(/\r/, ""); print; exit }')
     fi
@@ -250,18 +260,18 @@ discover_latest_github_release() {
     if [[ -z $discovered_version ]]; then
         local atom
         atom=$(curl -fsSL --connect-timeout 8 --max-time 15 \
-            -A "OSCAR-SystemUpdater/3.11" \
+            -A "OSCAR-SystemUpdater/4.0" \
             "${github_base}/releases.atom" 2>/dev/null || true)
         discovered_version=$(printf '%s\n' "$atom" | sed -n 's|.*/releases/tag/v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)["/?<].*|\1|p' | head -n 1)
     fi
 
     [[ -n $discovered_version ]] || fail "Unable to reach GitHub Releases at ${github_base} (host may be offline; use --from-zip or GUI Offline Bundle Upload)."
-    validate_semver_311 "$discovered_version"
+    validate_semver_format "$discovered_version"
 
     discovered_url="${github_base}/releases/download/v${discovered_version}/oscar-${discovered_version}.zip"
     local sha_raw
     sha_raw=$(curl -fsSL --connect-timeout 8 --max-time 15 \
-        -A "OSCAR-SystemUpdater/3.11" \
+        -A "OSCAR-SystemUpdater/4.0" \
         "${discovered_url}.sha256" 2>/dev/null || true)
     discovered_sha256=$(printf '%s\n' "$sha_raw" | grep -Eo '\b[0-9a-fA-F]{64}\b' | head -n 1 | tr 'A-F' 'a-f' || true)
 }
@@ -329,7 +339,7 @@ copy_deployment_state_into_target() {
         install -d -m 0755 "$dst_dir/tls"
         cp -pf "$src_dir/tls/"* "$dst_dir/tls/" 2>/dev/null || true
     fi
-    for receipt in .oscar-init-state .oscar-volume-adoption; do
+    for receipt in .oscar-init-state; do
         if [[ -f "$src_dir/$receipt" && ! -L "$src_dir/$receipt" ]]; then
             cp -pf "$src_dir/$receipt" "$dst_dir/$receipt"
         fi
@@ -373,12 +383,15 @@ perform_upgrade() {
             discover_latest_github_release
             target_ver=$discovered_version
             [[ -n $expected_sha ]] || expected_sha=$discovered_sha256
-        else
-            validate_semver_311 "$target_ver"
-            if [[ -z $expected_sha ]]; then
-                local sha_url="${github_base}/releases/download/v${target_ver}/oscar-${target_ver}.zip.sha256"
-                expected_sha=$(curl -fsSL --connect-timeout 8 --max-time 15 -A "OSCAR-SystemUpdater/3.11" "$sha_url" 2>>"$log_file" | grep -Eo '\b[0-9a-fA-F]{64}\b' | head -n 1 | tr 'A-F' 'a-f' || true)
-            fi
+        fi
+        if ! is_semver_40 "$target_ver"; then
+            write_bridge_status "FAILED" "FAILED" 0 "$target_ver" "$req_id" "$action_name" "In-place system update requires OSCAR 4.0.0 or newer (received ${target_ver})." "$log_file"
+            rm -rf -- "$work_tmp"
+            fail "In-place system update requires OSCAR 4.0.0 or newer (received $target_ver)."
+        fi
+        if [[ -z $expected_sha ]]; then
+            local sha_url="${github_base}/releases/download/v${target_ver}/oscar-${target_ver}.zip.sha256"
+            expected_sha=$(curl -fsSL --connect-timeout 8 --max-time 15 -A "OSCAR-SystemUpdater/4.0" "$sha_url" 2>>"$log_file" | grep -Eo '\b[0-9a-fA-F]{64}\b' | head -n 1 | tr 'A-F' 'a-f' || true)
         fi
         [[ -n $expected_sha ]] || {
             write_bridge_status "FAILED" "FAILED" 0 "$target_ver" "$req_id" "$action_name" "Release SHA-256 checksum file not found for v${target_ver}." "$log_file"
@@ -404,7 +417,11 @@ PY
 )
             fi
         fi
-        validate_semver_311 "$target_ver"
+        if ! is_semver_40 "$target_ver"; then
+            write_bridge_status "FAILED" "FAILED" 0 "$target_ver" "$req_id" "$action_name" "In-place system update requires OSCAR 4.0.0 or newer (received ${target_ver})." "$log_file"
+            rm -rf -- "$work_tmp"
+            fail "In-place system update requires OSCAR 4.0.0 or newer (received $target_ver)."
+        fi
     fi
 
     assert_free_disk "$script_dir"
@@ -431,7 +448,7 @@ PY
         local dl_url="${github_base}/releases/download/v${target_ver}/oscar-${target_ver}.zip"
         downloaded_zip="$work_tmp/oscar-${target_ver}.zip"
         write_bridge_status "RUNNING" "DOWNLOADING" 38 "$target_ver" "$req_id" "$action_name" "Downloading oscar-${target_ver}.zip from GitHub Releases..." "$log_file"
-        if ! curl -fL --retry 2 --connect-timeout 15 -A "OSCAR-SystemUpdater/3.11" -o "$downloaded_zip" "$dl_url" >>"$log_file" 2>&1; then
+        if ! curl -fL --retry 2 --connect-timeout 15 -A "OSCAR-SystemUpdater/4.0" -o "$downloaded_zip" "$dl_url" >>"$log_file" 2>&1; then
             write_bridge_status "FAILED" "FAILED" 0 "$target_ver" "$req_id" "$action_name" "Failed downloading oscar-${target_ver}.zip from GitHub Releases." "$log_file"
             rm -rf -- "$work_tmp"
             fail "Download failed for $dl_url"

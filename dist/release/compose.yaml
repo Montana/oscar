@@ -149,12 +149,11 @@ services:
       - -c
       - shared_preload_libraries=pg_stat_statements
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql
     read_only: true
     tmpfs:
       - /tmp
       - /var/run/postgresql
-      - /var/lib/postgresql:rw,noexec,nosuid,nodev,size=1m,mode=0755,uid=999,gid=999
     cap_drop:
       - ALL
     security_opt:

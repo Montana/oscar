@@ -7,7 +7,7 @@ set -eu
 # created with pg_basebackup --wal-method=stream, so required WAL is already in
 # pg_wal. The always-miss restore command proves recovery has no external WAL
 # dependency; completion then promotes onto a fresh timeline.
-data_directory=${1:-/var/lib/postgresql/data}
+data_directory=${1:-${PGDATA:-/var/lib/postgresql/19/docker}}
 case "$data_directory" in /*) ;; *) echo 'ERROR: PostgreSQL data directory must be absolute' >&2; exit 1 ;; esac
 [ -d "$data_directory" ] && [ ! -L "$data_directory" ] || {
     echo 'ERROR: PostgreSQL restore data directory is missing or unsafe' >&2

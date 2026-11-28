@@ -1,21 +1,24 @@
-# OSCAR 3.12.2 storage architecture
+# OSCAR 4.0.0 storage architecture
 
-OSCAR 3.12.2 separates live operational data, durable RPM source records, retained media, and
-long-term observation history. PostgreSQL remains the authoritative hot store and metadata catalog;
-immutable Apache Parquet V2 files carry the high-volume history using a **Split-at-Export +
-Event-Only Multi-Tier Compaction** design. This keeps normal Open Sensor Hub (OSH) reads and
-identities intact while eliminating telemetry write amplification (`1.0x` write-once storage for
-`98.77%` of ingested rows) and keeping searchable operational event queries fast across multi-year
-archives.
+OSCAR 4.0.0 separates live operational data, durable RPM source records, retained media, and
+long-term observation history. PostgreSQL 19.0 + PostGIS 3.7.0 (native versioned
+`PGDATA=/var/lib/postgresql/19/docker` inside `oscar_postgres_data:/var/lib/postgresql`, zero
+anonymous Docker volumes) remains the authoritative hot store and metadata catalog; immutable Apache
+Parquet V2 files carry the high-volume history using a **Single-Pass Streaming Split-at-Export +
+Event-Only Multi-Tier Compaction** design with **WGS-84 spatial catalog envelopes**. This keeps
+normal Open Sensor Hub (OSH) reads and identities intact while eliminating telemetry write
+amplification (`1.0x` write-once storage for `98.77%` of ingested rows), eliminating multi-pass
+PostgreSQL activation temp spills, and keeping searchable operational and future geospatial queries
+fast across multi-year archives with **zero growing SQL indexes**.
 
 This guide describes the architecture. See [Data lifecycle](DATA_LIFECYCLE.md) for retention rules,
 [archive format](ARCHIVE_FORMAT.md) for the portable file contract,
 [backup and restore](BACKUP_RESTORE.md) for protection procedures, and
 [storage operations](STORAGE_OPERATIONS.md) for the operator runbook.
 
-Deployment and storage operation are supported only on Ubuntu Server 24.04 x86-64 and Windows 11
-x86-64 with Docker Desktop/WSL 2. macOS is source/build-inspection only for this storage profile;
-deployment and storage commands fail closed there.
+Deployment and storage operation are supported only on Ubuntu Server 24.04 or 26.04 LTS x86-64 and
+Windows 11 x86-64 with Docker Desktop/WSL 2. macOS is source/build-inspection only for this storage
+profile; deployment and storage commands fail closed there.
 
 ## Design goals
 
@@ -35,7 +38,7 @@ deployment and storage commands fail closed there.
 
 | Data | Primary location | Owner | Default lifecycle |
 | --- | --- | --- | --- |
-| Transactional records, OSH metadata, and 30-minute observation staging | PostgreSQL `postgres_data` volume | Tiered OSH database | All 26 operational and evidentiary observation streams (`gammaCounts`, `gammaThreshold`, `neutronCounts`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`, `status`, `emlContextual`, `emlScanContextual`, `emlAnalysis`, `dailyFile`, `connectionStatus`, `occupancyStatus`, `tamper`, `occupancy`, `adjudication`, `report`, `siteStatistics`, `nationalSummary`, `vehicleOcr`, `location`, `alarm`, `KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport`) commit first to short-lived LOGGED 30-minute child relations (`osg_*`); after verified Parquet activation and exact parity the whole child is dropped, while `oscar_obs_latest`, `oscar_archive_schema` summary counters, `oscar_event_locator`, `oscar_obs_overlay` (for adjudicated archived occupancies), and datastream-scoped `oscar_tombstone` remain in PostgreSQL alongside static singleton configuration streams (`sensorLocation`, `adjudicationCodes`, `siteInfo`, ~52 rows total in `ONLY oscar.obs`) |
+| Transactional records, OSH metadata, and 30-minute observation staging | PostgreSQL 19.0 + PostGIS 3.7.0 `postgres_data` volume (`/var/lib/postgresql/19/docker`) | Tiered OSH database | All 26 operational and evidentiary observation streams (`gammaCounts`, `gammaThreshold`, `neutronCounts`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`, `status`, `emlContextual`, `emlScanContextual`, `emlAnalysis`, `dailyFile`, `connectionStatus`, `occupancyStatus`, `tamper`, `occupancy`, `adjudication`, `report`, `siteStatistics`, `nationalSummary`, `vehicleOcr`, `location`, `alarm`, `KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport`) commit first to short-lived LOGGED 30-minute child relations (`osg_*`); during export activation, the shared single-pass `ArchiveStreamStatsAccumulator` + `SpatialEnvelopeExtractor` compute all 26 summary counters, OCR Bloom filters, event locators, and nullable WGS-84 spatial bounds (`oscar_archive_schema.min_lat/max_lat/min_lon/max_lon` and `oscar_obs_latest.latest_lat/latest_lon/latest_alt`, zero growing SQL indexes) in Java without PostgreSQL temp-table sort spills, preserving `oscar_archive_activation_row` optimistic concurrency locking; after verified Parquet activation and exact parity the whole child is dropped, while `oscar_obs_latest`, `oscar_archive_schema`, `oscar_event_locator`, `oscar_obs_overlay` (for adjudicated archived occupancies), and datastream-scoped `oscar_tombstone` remain in PostgreSQL alongside static singleton configuration streams (`sensorLocation`, `adjudicationCodes`, `siteInfo`, ~52 rows total in `ONLY oscar.obs`) |
 | Cold detector observations | `${OSCAR_ARCHIVE_DIR}` bind mount | Tiered OSH database and archive catalog | Immutable Parquet generation plus manifest and schema snapshot on an explicit host bind mount (preserving dedicated-disk attachability, `docker compose down -v` survival, and offline host backup/ACL verification); on Windows WSL 2 `9p`/`drvfs` mounts, `ParquetArchiveReader` maintains a disk-proportional (`2–8 GiB`) native `ext4` cache (`/var/lib/oscar/.cache/oscar-9p-parquet-cache`, excluded from backups) to avoid repeated `9p` read amplification |
 | Daily-file source journal & Rapiscan daily setup sync | `files/.dailyfile-journal` and `config.json` in `oscar_state` | Daily File Journal service & `RapiscanConfigSaver` | Per-lane framed segments and publication ledger; private sealed segments expire after 30 days only after immutable-publication validation and exact frozen replay, with an optional additional backup gate. Rapiscan daily `SG1`–`SG3` and `SN1`–`SN2` setup records update `RapiscanConfig` in memory and coalesce changes into `config.json` asynchronously |
 | Published daily files | `files/dailyfiles` in `oscar_state` | Daily File Journal service | Immutable legacy CSV plus versioned SHA-256 manifest |
@@ -73,8 +76,17 @@ restore preserves and revalidates the target identities instead of trusting sour
 Setup creates the exact named volumes `oscar_oscar_state` and `oscar_postgres_data` and labels new
 volumes with the deployment UUID. The supported administration workflow validates ownership before
 invoking Compose. Compose declares those names as external resources, so it does not create,
-relabel, or offer to recreate them. A deliberately adopted pre-label volume is instead bound by its
-deployment-specific adoption receipt and immutable Docker creation time.
+relabel, or offer to recreate them. Mounting `oscar_postgres_data` directly at `/var/lib/postgresql`
+(with `PGDATA=/var/lib/postgresql/<major>/docker`) eliminates anonymous Docker volumes and allows
+future PostgreSQL major-version upgrades to execute side-by-side inside the same named volume with
+atomic `.oscar-rollback-<old_major>` zero-copy rollback.
+
+Catalog-level geospatial primitives (`ArchiveCatalog.listGenerationsIntersectingBbox`, including
+antimeridian wrap, and `ArchiveCatalog.selectLatestSpatialPositions`, excluding tombstones) query
+the nullable WGS-84 spatial envelope columns on `oscar_archive_schema` and `oscar_obs_latest` in
+sub-millisecond SQL time with zero growing SQL indexes, pruning non-spatial fixed-portal streams
+before opening DuckDB and preparing the storage layer for future mobile PWA and tactical
+situational-awareness integrations.
 
 PostgreSQL does not continuously archive WAL in this profile. Schema-v2 snapshots stream all WAL
 needed by the online backup into `postgres/pg_wal`; `pg_verifybackup` validates that range.
@@ -544,7 +556,7 @@ policy to hot, cold, exported, and backup copies.
 
 ## 3.12.0 compatibility boundary
 
-OSCAR 3.12.2 is a substantial storage-profile update. A new installation uses:
+OSCAR 4.0.0 is a substantial storage-profile update. A new installation uses:
 
 - `OscarTieredObsSystemDatabaseConfig` with explicit `PARQUET_PRIMARY`, sequential IDs, and batched
   commit-durable PostgreSQL staging for the allowlisted immutable outputs;

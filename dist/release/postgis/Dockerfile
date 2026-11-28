@@ -6,12 +6,14 @@ LABEL org.opencontainers.image.title="OSCAR PostGIS" \
       com.botts.oscar.storage-profile="${OSCAR_VERSION}"
 
 ENV OSCAR_STORAGE_PROFILE_VERSION="${OSCAR_VERSION}"
-# PostgreSQL 18+/19+ official images default PGDATA to /var/lib/postgresql/<major>/docker.
-# Pin PGDATA to OSCAR's canonical /var/lib/postgresql/data mountpoint and pre-create
-# the directory with postgres:postgres 0700 ownership so fresh named volumes inherit
-# exact copy-up ownership even under rootless (user: postgres, cap_drop: ALL) boot.
-ENV PGDATA=/var/lib/postgresql/data
-RUN install -d -o postgres -g postgres -m 0700 /var/lib/postgresql/data
+# PostgreSQL 18+/19+ official images store cluster data under the versioned
+# /var/lib/postgresql/<major>/docker layout inside the /var/lib/postgresql
+# volume. Pre-create the PG 19 directory tree with postgres:postgres 0700
+# ownership so fresh named volumes inherit exact copy-up ownership under
+# rootless (user: postgres, cap_drop: ALL) boot while future major upgrades
+# run side-by-side inside the same volume with zero-copy instant rollback.
+ENV PGDATA=/var/lib/postgresql/19/docker
+RUN install -d -o postgres -g postgres -m 0700 /var/lib/postgresql /var/lib/postgresql/19 /var/lib/postgresql/19/docker
 
 COPY init-extensions.sql /docker-entrypoint-initdb.d/init-extensions.sql
 COPY init-app-role.sh /docker-entrypoint-initdb.d/20-init-app-role.sh

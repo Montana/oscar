@@ -175,6 +175,11 @@ for (const staleWalSetting of ['archive_mode=on', 'archive_command=', 'archive_t
         fail(`the PostgreSQL service still contains retired external-WAL setting ${staleWalSetting}`);
     }
 }
+if (!postgresService.includes('postgres_data:/var/lib/postgresql') ||
+    postgresService.includes('postgres_data:/var/lib/postgresql/data') ||
+    postgresService.includes('/var/lib/postgresql:rw,noexec,nosuid,nodev')) {
+    fail('the PostgreSQL service must mount postgres_data directly at /var/lib/postgresql without pre-4.0 flat PGDATA or tmpfs masks');
+}
 
 const oscarService = compose.match(/^  oscar:\r?\n[\s\S]*?(?=^  postgres:)/m)?.[0];
 const nativeTmpfs = '/run/oscar-native:rw,exec,nosuid,nodev,size=256m,mode=0700,uid=10001,gid=10001';
@@ -413,10 +418,14 @@ const staleDocumentation = [
     [/secondary[- ]drive|absolute-secondary-drive-path/i, 'retired mandatory-secondary-drive backup wording'],
     [/archive hot retention \| 30 days|older than 30 days|after the 30-day cutoff/i, 'retired thirty-day cold-tier default'],
 ];
+const retiredPre40Instructions = /--adopt-legacy-volumes|-AdoptLegacyVolumes|--adopt-legacy-storage-roots|-AdoptLegacyStorageRoots|\.oscar-volume-adoption|\bbackup-prune\b/;
 for (const relative of markdownFiles) {
     const source = fs.readFileSync(path.join(root, relative), 'utf8');
     for (const [pattern, description] of staleDocumentation) {
         if (pattern.test(source)) fail(`${relative} contains ${description}`);
+    }
+    if (!relative.endsWith('/changelog.md') && relative !== 'changelog.md' && retiredPre40Instructions.test(source)) {
+        fail(`${relative} contains retired pre-4.0 legacy adoption or backup-prune instructions`);
     }
 }
 
