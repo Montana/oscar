@@ -1822,6 +1822,19 @@ function Get-PostgresImageMajorVersion([string]$Image) {
     return ''
 }
 
+function Get-PostgresContainerMajorVersion([string]$Container) {
+    # Inspect the container's own Config.Env rather than its .Image manifest:
+    # under Docker 29+ containerd image store, a same-tag rebuild can GC the
+    # old image manifest while the existing container is still running/stopped.
+    $envLines = @(& docker inspect $Container --format '{{range .Config.Env}}{{println .}}{{end}}' 2>$null)
+    if ($LASTEXITCODE -ne 0) { return '' }
+    foreach ($line in $envLines) {
+        $text = ([string]$line).Trim()
+        if ($text -match '^PG_MAJOR=([1-9][0-9]*)$') { return $Matches[1] }
+    }
+    return ''
+}
+
 function Get-PostgresVolumeMajorVersion([string]$HelperImage, [string]$VolumeName = 'oscar_postgres_data') {
     $probe = @'
 if [ -f /var/lib/postgresql/data/PG_VERSION ]; then
@@ -1956,13 +1969,12 @@ function Invoke-PostgresMajorUpgradeIfNeeded {
     $sourceImage = ''
     $sourceWasRunning = $false
     $ephemeralSourceCid = ''
+    $existingPgCid = ''
     $existingIds = @(& docker ps -aq --filter label=com.docker.compose.project=oscar --filter label=com.docker.compose.service=postgres --filter label=com.docker.compose.oneoff=False 2>$null | Where-Object { $_ })
     if ($existingIds.Count -ge 1) {
-        $candCid = ([string]$existingIds[0]).Trim()
-        $candImg = ((@(& docker inspect --format '{{.Image}}' $candCid 2>$null) -join '').Trim())
-        if ($candImg -and (Get-PostgresImageMajorVersion $candImg) -ceq $clusterMajor) {
-            $sourceCid = $candCid
-            $sourceImage = $candImg
+        $existingPgCid = ([string]$existingIds[0]).Trim()
+        if ((Get-PostgresContainerMajorVersion $existingPgCid) -ceq $clusterMajor) {
+            $sourceCid = $existingPgCid
         }
     }
 
@@ -1977,11 +1989,18 @@ function Invoke-PostgresMajorUpgradeIfNeeded {
             $isRunning = ((@(& docker inspect --format '{{.State.Running}}' $sourceCid 2>$null) -join '').Trim())
             if ($isRunning -ceq 'true') {
                 $sourceWasRunning = $true
+                Write-Host "Using running PostgreSQL $clusterMajor container ($($sourceCid.Substring(0, [Math]::Min(12, $sourceCid.Length)))) for logical export..."
             } else {
                 Write-Host "Starting existing PostgreSQL $clusterMajor container ($($sourceCid.Substring(0, [Math]::Min(12, $sourceCid.Length)))) for logical export..."
                 Invoke-External 'docker' @('start', $sourceCid) | Out-Null
             }
         } else {
+            if ($existingPgCid) {
+                $existingRunning = ((@(& docker inspect --format '{{.State.Running}}' $existingPgCid 2>$null) -join '').Trim())
+                if ($existingRunning -ceq 'true') {
+                    Invoke-External 'docker' @('stop', '--timeout', '60', $existingPgCid) | Out-Null
+                }
+            }
             $sourceImage = Find-LocalPostgresImageForMajor $clusterMajor
             if (-not $sourceImage) {
                 Fail "PostgreSQL data volume is major version $clusterMajor, target is $targetMajor, and neither a PG $clusterMajor container nor a local PG $clusterMajor PostGIS image is available. Preserve oscar_postgres_data, load or start the prior PG $clusterMajor OSCAR release image, and retry upgrade."
@@ -2044,15 +2063,24 @@ printf 'PostgreSQL upgrade space check passed: cluster=%s KiB, required=%s KiB, 
             $pgImage, 'dump', $clusterMajor, '/stage')
 
         Write-Host "Stopping PostgreSQL $clusterMajor cleanly before snapshotting PGDATA..."
-        Invoke-External 'docker' @('stop', '--time', '60', $sourceCid) | Out-Null
+        Invoke-External 'docker' @('stop', '--timeout', '60', $sourceCid) | Out-Null
         if ($ephemeralSourceCid) {
             & docker rm -f $ephemeralSourceCid *> $null
             $ephemeralSourceCid = ''
         }
 
+        $stillRunningPg = @(& docker ps -q --filter label=com.docker.compose.project=oscar --filter label=com.docker.compose.service=postgres --filter label=com.docker.compose.oneoff=False 2>$null | Where-Object { $_ })
+        if ($stillRunningPg.Count -gt 0) {
+            Fail "Refusing to snapshot PGDATA while PostgreSQL container is still running: $($stillRunningPg -join ',')"
+        }
+
         Write-Host "Snapshotting untouched PostgreSQL $clusterMajor cluster to rollback volume $backupVol..."
         $snapshotScript = @'
 expected=$1
+[ ! -e /data/postmaster.pid ] || {
+    echo 'Refusing to snapshot PGDATA: postmaster.pid is still present.' >&2
+    exit 1
+}
 cp -a /data/. /backup/
 sync -f /backup 2>/dev/null || sync
 [ -f /backup/PG_VERSION ] && [ -f /backup/global/pg_control ] || {
@@ -2119,7 +2147,7 @@ actual=$(tr -d '[:space:]' </backup/PG_VERSION)
             '--volume', "${appPwFile}:/run/secrets/oscar_db_password:ro",
             $pgImage, 'restore', '/stage')
 
-        Invoke-External 'docker' @('stop', '--time', '60', $targetCid) | Out-Null
+        Invoke-External 'docker' @('stop', '--timeout', '60', $targetCid) | Out-Null
         & docker rm -f $targetCid *> $null
 
         if ((Get-PostgresVolumeMajorVersion $pgImage 'oscar_postgres_data') -cne $targetMajor) {

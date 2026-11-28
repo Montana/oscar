@@ -1551,6 +1551,17 @@ postgres_image_major_version() {
     printf '%s' "$major"
 }
 
+postgres_container_major_version() {
+    local container=$1 major
+    # Inspect the container's own Config.Env rather than its .Image manifest:
+    # under Docker 29+ containerd image store, a same-tag rebuild can GC the
+    # old image manifest while the existing container is still running/stopped.
+    major=$(docker inspect "$container" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null |
+        awk -F= '$1 == "PG_MAJOR" { print $2; exit }' | tr -d '\r[:space:]')
+    [[ $major =~ ^[1-9][0-9]*$ ]] || return 1
+    printf '%s' "$major"
+}
+
 postgres_volume_major_version() {
     local helper_image=$1 volume=${2:-oscar_postgres_data} version
     version=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -1745,16 +1756,17 @@ upgrade_postgres_major_if_needed() {
     pg_upgrade_active_image=$pg_image
     pg_upgrade_active_cluster_major=$cluster_major
 
-    # Locate the existing PostgreSQL container or a local PostGIS image matching cluster_major.
-    source_cid=$(docker ps -aq \
+    # Locate the existing PostgreSQL container (inspecting container Config.Env directly so
+    # Docker 29+ containerd image-manifest GC on same-tag rebuilds cannot hide it) or fall
+    # back to a local PostGIS image matching cluster_major.
+    local existing_pg_cid=''
+    existing_pg_cid=$(docker ps -aq \
         --filter "label=com.docker.compose.project=$compose_project" \
         --filter label=com.docker.compose.service=postgres \
         --filter label=com.docker.compose.oneoff=False | head -n 1 || true)
-    if [[ -n $source_cid ]]; then
-        source_image=$(docker inspect --format '{{.Image}}' "$source_cid" 2>/dev/null || true)
-        if [[ -z $source_image ]] || [[ $(postgres_image_major_version "$source_image" || true) != "$cluster_major" ]]; then
-            source_cid=''
-            source_image=''
+    if [[ -n $existing_pg_cid ]]; then
+        if [[ $(postgres_container_major_version "$existing_pg_cid" || true) == "$cluster_major" ]]; then
+            source_cid=$existing_pg_cid
         fi
     fi
 
@@ -1772,11 +1784,20 @@ upgrade_postgres_major_if_needed() {
         if [[ $(docker inspect --format '{{.State.Running}}' "$source_cid" 2>/dev/null || true) == true ]]; then
             source_was_running=true
             pg_upgrade_active_source_was_running=true
+            printf 'Using running PostgreSQL %s container (%s) for logical export...\n' "$cluster_major" "${source_cid:0:12}"
         else
             printf 'Starting existing PostgreSQL %s container (%s) for logical export...\n' "$cluster_major" "${source_cid:0:12}"
             docker start "$source_cid" >/dev/null
         fi
     else
+        # Hard mutual-exclusion guarantee: never launch an ephemeral postmaster while any
+        # existing compose postgres container is running or postmaster.pid is present.
+        if [[ -n $existing_pg_cid ]] && [[ $(docker inspect --format '{{.State.Running}}' "$existing_pg_cid" 2>/dev/null || true) == true ]]; then
+            docker stop --timeout 60 "$existing_pg_cid" >/dev/null
+        fi
+        docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user 999:999 --entrypoint sh --volume "$data_vol:/data:ro" "$pg_image" -eu -c \
+            'if [ -e /data/postmaster.pid ]; then echo "Refusing to start temporary PostgreSQL engine while postmaster.pid is still present." >&2; exit 1; fi'
         source_image=$(find_local_postgres_image_for_major "$cluster_major" || true)
         [[ -n $source_image ]] ||
             fail "PostgreSQL data volume is major version $cluster_major, target is $target_major, and neither a PG $cluster_major container nor a local PG $cluster_major PostGIS image is available. Preserve oscar_postgres_data, load or start the prior PG $cluster_major OSCAR release image, and retry upgrade."
@@ -1837,12 +1858,21 @@ upgrade_postgres_major_if_needed() {
 
     # Cleanly shut down source PG cluster before taking the immutable pre-upgrade byte-for-byte backup.
     printf 'Stopping PostgreSQL %s cleanly before snapshotting PGDATA...\n' "$cluster_major"
-    docker stop --time 60 "$source_cid" >/dev/null
+    docker stop --timeout 60 "$source_cid" >/dev/null
     if [[ -n $ephemeral_source_cid ]]; then
         docker rm -f "$ephemeral_source_cid" >/dev/null 2>&1 || true
         ephemeral_source_cid=''
         pg_upgrade_active_ephemeral_source_cid=''
     fi
+
+    # Hard mutual-exclusion verification: refuse to snapshot or mutate PGDATA if any
+    # compose postgres container is still running or postmaster.pid still exists.
+    local running_pg=''
+    running_pg=$(docker ps -q \
+        --filter "label=com.docker.compose.project=$compose_project" \
+        --filter label=com.docker.compose.service=postgres \
+        --filter label=com.docker.compose.oneoff=False || true)
+    [[ -z $running_pg ]] || fail "Refusing to snapshot PGDATA while PostgreSQL container is still running: $running_pg"
 
     printf 'Snapshotting untouched PostgreSQL %s cluster to rollback volume %s...\n' "$cluster_major" "$backup_vol"
     docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -1851,6 +1881,9 @@ upgrade_postgres_major_if_needed() {
         --volume "$backup_vol:/backup" \
         "$pg_image" -eu -c '
             expected=$1
+            [ ! -e /data/postmaster.pid ] || {
+                echo "Refusing to snapshot PGDATA: postmaster.pid is still present." >&2; exit 1
+            }
             cp -a /data/. /backup/
             sync -f /backup 2>/dev/null || sync
             [ -f /backup/PG_VERSION ] && [ -f /backup/global/pg_control ] || {
@@ -1907,7 +1940,7 @@ upgrade_postgres_major_if_needed() {
         --volume "$app_pw_file:/run/secrets/oscar_db_password:ro" \
         "$pg_image" restore /stage
 
-    docker stop --time 60 "$target_cid" >/dev/null
+    docker stop --timeout 60 "$target_cid" >/dev/null
     docker rm -f "$target_cid" >/dev/null 2>&1 || true
     pg_upgrade_active_target_cid=''
 
