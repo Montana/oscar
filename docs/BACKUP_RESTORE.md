@@ -146,8 +146,8 @@ sorted without duplicates, have exactly 37 bytes per UUID record, and remain wit
 entry/byte bounds. Both launchers stream this file while calculating its receipt; they do not read
 the complete list into memory or construct an SQL UUID-array literal. A backup with no active or
 sealed generations uses a valid empty file (count and bytes zero, with the standard SHA-256 of empty
-content). The epoch must identify exactly OSCAR
-3.12.0, not merely any semantic version. Before destructive restore, OSCAR also compares the current
+content). The epoch must identify the exact running OSCAR
+4.0.0-dev.1 release, not merely any semantic version. Before destructive restore, OSCAR also compares the current
 application, PostgreSQL, and gateway image names, immutable IDs, and required release labels with
 the authenticated inventory. Exact names, content-addressed IDs, and required labels are hard
 gates. Repository digests are recorded as registry provenance, but a difference is only warned
@@ -451,7 +451,7 @@ Windows:
 The restore workflow:
 
 1. verifies the backup again;
-2. validates exact 3.12.0 release identity and local image availability again after verification;
+2. validates exact 4.0.0-dev.1 release identity and local image availability again after verification;
 3. decrypts the backed-up `.env`, `secrets/`, and `tls/` into a private staging directory, merges
    the target-local environment bindings, and validates the entire staged replacement set;
 4. for schema v1 only, authenticates its required legacy WAL payload but does not stage, merge, or
@@ -532,7 +532,7 @@ restore, review container image provenance, endpoint identity, and TLS acceptanc
 - `image-inventory.txt` enforces exact OCI image `sha256` ID parity (`application_id`,
   `postgres_id`, and `gateway_id`) during `restore`. Load the exact `offline-images.tar` (or
   digest-pinned images) that produced the backup—or upgrade the source deployment to the target
-  host's exact 3.12.0 release bundle before taking the migration backup—so image IDs match bit-for-bit.
+  host's exact 4.0.0-dev.1 release bundle before taking the migration backup—so image IDs match bit-for-bit.
 - Source TLS material (`tls/server.crt` and `tls/server.key`) and application credentials are
   restored, while the target `OSCAR_HOSTNAME`, `OSCAR_HTTPS_PORT`, and `OSCAR_TLS_SANS` bindings in
   `.env` remain authoritative. If the replacement host uses a new IP address or DNS name that is not

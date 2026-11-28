@@ -69,8 +69,8 @@ chmod 600 .env
 Whenever you unpack and deploy a new OSCAR 4.0.0-dev.1 build into a clean versioned folder, preview and apply the release rebind helper (which verifies the running container provenance over strict SSH without touching secrets):
 
 ```sh
-./scripts/rebind-active-release.sh --build-label 3.12.0-rc1
-./scripts/rebind-active-release.sh --apply --build-label 3.12.0-rc1
+./scripts/rebind-active-release.sh --build-label 4.0.0-dev.1
+./scripts/rebind-active-release.sh --apply --build-label 4.0.0-dev.1
 ```
 
 ---

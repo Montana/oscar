@@ -17,7 +17,7 @@ docker compose exec gateway nginx -v
 docker compose exec gateway nginx -t
 ```
 
-Confirm the running gateway reports `nginx/1.30.7` (or a newer patched version), passes its configuration check, and serves HTTPS, Viewer/Admin routes, and live video. HTTP/2 and TLS 1.3 remain enabled with the patched binary.
+Confirm the running gateway reports `nginx/1.30.8` (or a newer patched version), passes its configuration check, and serves HTTPS, Viewer/Admin routes (with `gzip` compression across `application/json`, `application/om+json`, `application/sml+json`, GeoJSON/JS/CSS/SVG/XML — verified at `39.91×` compression on 50-lane `systems`, `200.6 KB -> 5.0 KB` in `12.6 ms` p50 — plus `keepalive 128` and unbuffered `/sensorhub/mqtt` WebSockets), and live video. HTTP/2 and TLS 1.3 remain enabled with the patched binary.
 
 ## Supported deployment and operation hosts
 
@@ -69,7 +69,7 @@ Always configure **H.264 (`Main` or `High` profile, CBR or capped VBR)** with a 
 
 #### Projected multi-year storage & query latency (`5` Lanes vs. `50` Lanes, Option A Split-at-Export & OCR enabled)
 
-Under measured Option A Split-at-Export (`RAW_TELEMETRY` write-once at `1.0x` write amplification + event-only `RAW_EVENTS -> DAILY_EVENTS -> MONTHLY_EVENTS` Parquet V2 compaction across all `26` allowlisted streams, `100` occupancies/lane/day, `5%–10%` radiation alarm rate, `1× 1080p @ 15 fps` OCR + `1× 720p @ 15 fps` overview camera per lane, 24-hour MP4 grace, `secondaryFrameRetentionDays = 30` pruning 4 of 5 JPEGs down to `frame-03.jpg`, and `ocrCropRetentionDays = 365`):
+Under measured Option A Split-at-Export (`RAW_TELEMETRY` write-once at `1.0x` write amplification + event-only `RAW_EVENTS -> DAILY_EVENTS -> MONTHLY_EVENTS` Parquet V2 compaction across all `25` persisted streams with `"dailyFile"` short-circuited in `archive.liveOnlyOutputNames`, `100` occupancies/lane/day, `5%–10%` radiation alarm rate, `1× 1080p @ 15 fps` OCR + `1× 720p @ 15 fps` overview camera per lane, 24-hour MP4 grace, `secondaryFrameRetentionDays = 30` pruning 4 of 5 JPEGs down to `frame-03.jpg`, and `ocrCropRetentionDays = 365`):
 
 | Reference Deployment | Steady `oscar` `anon` RAM / `postgres` RSS | Hot Stage PG + Year-10 `oscar_archive_schema` Catalog | Net Annual Growth (`Parquet + frame-03.jpg + Catalog + CSVs`) | **Year 1** Total Disk | **Year 5** Total Disk | **Year 10** Total Disk | Certified Bounded Hot/Cold Query Latency (Year 1 → Year 10) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -152,18 +152,18 @@ reservations, as well as `wsl2-sparse-vhd` (`[experimental] sparseVhd=true`), `g
 Windows' `Public` firewall profile (which blocks inbound Docker Desktop port publishing on `443`),
 pass `-ConfigureLanHttpsFirewall` (or `.\oscar.bat prepare-host -ConfigureLanHttpsFirewall`) to
 switch connected wired `802.3` Ethernet adapters to `Private` and configure a scoped
-`OSCAR-HTTPS-Gateway-In` rule (`TCP 443,80`, `Private,Domain`, `LocalSubnet` and `100.64.0.0/10`).
+`OSCAR-HTTPS-Gateway-In` rule (`TCP 443,80`, `Private,Domain`, `LocalSubnet` and the RFC 6598 Tailscale carrier-grade NAT range).
 
-### Ubuntu 24.04 unattended server preparation, hotel-room staging & air-gapped cutover
+### Ubuntu 24.04 & 26.04 LTS unattended server preparation, hotel-room staging & air-gapped cutover
 
-Ubuntu Server 24.04 LTS defaults to a `100 GiB` `ubuntu-lv` root logical volume even on multi-terabyte NVMe drives, offers a Snap-confined `docker` installer checkbox that breaks bind mounts, leaves `unattended-upgrades` or desktop sleep targets unguarded, and can stall boot for 120 seconds on air-gapped multi-NIC portals without internet or DHCP. Run `configure-ubuntu-host.sh` through `oscar.sh` before or after `init` (and see [UBUNTU_FIELD_SETUP_GUIDE.md](../../docs/UBUNTU_FIELD_SETUP_GUIDE.md) plus `ubuntu/` for declarative `autoinstall`, Netplan, and Ansible templates, bootable USB links, and unknown-IP sensor discovery):
+Ubuntu Server 24.04 and 26.04 LTS default to a `100 GiB` `ubuntu-lv` root logical volume even on multi-terabyte NVMe drives, offer a Snap-confined `docker` installer checkbox that breaks bind mounts, leave `unattended-upgrades` or desktop sleep targets unguarded, and can stall boot for 120 seconds on air-gapped multi-NIC portals without internet or DHCP. Run `configure-ubuntu-host.sh` through `oscar.sh` before or after `init` (and see [UBUNTU_FIELD_SETUP_GUIDE.md](../../docs/UBUNTU_FIELD_SETUP_GUIDE.md) plus `ubuntu/` for declarative `autoinstall`, Netplan, and Ansible templates, bootable USB links, and unknown-IP sensor discovery):
 
 ```sh
 sudo bash oscar.sh host-check
 sudo bash oscar.sh prepare-host --expand-lvm --configure-ufw
 ```
 
-`host-check` audits Ubuntu LVM headroom, Docker/Compose health, `gateway-tls-cert` expiration (`<= 30 d` WARN, `<= 7 d`/expired FAIL), `postgres-xid-headroom` (`age(datfrozenxid)`), SSH hardening, and network stability. In `compose.yaml` and `.env.example`, OSCAR also defaults `oscar-postgres-1` to `shm_size: 256m` (preventing PostgreSQL 16 parallel maintenance from exhausting Docker's `64 MiB` `/dev/shm`) and configures `OSCAR_JAVA_OPTS` with G1GC concurrent periodic idle-heap uncommitting (`-XX:G1PeriodicGCInterval=300000 -XX:+G1PeriodicGCInvokesConcurrent -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=35`) so quiet portals return unused heap pages back to the host OS.
+`host-check` audits Ubuntu LVM headroom, Docker/Compose health, `gateway-tls-cert` expiration (`<= 30 d` WARN, `<= 7 d`/expired FAIL), `postgres-xid-headroom` (`age(datfrozenxid)`), SSH hardening, and network stability. In `compose.yaml` and `.env.example`, OSCAR tunes PostgreSQL 19.0 (`shm_size: 256m`, `shared_buffers=512MB`, `work_mem=32MB`, `random_page_cost=1.1`, `effective_io_concurrency=64`, `io_method=worker`, `io_max_workers=6`, `io_combine_limit=256kB`, `wal_compression=lz4`, preventing parallel maintenance from exhausting `/dev/shm`), prunes `~112 MiB` of unused foreign-arch JavaCPP/FFmpeg native JARs (`oscar-4.0.0-dev.1.zip`: `588 MiB -> 476 MiB`), and configures JDK 25 LTS `OSCAR_JAVA_OPTS` with compact object headers and G1GC concurrent periodic idle-heap uncommitting (`-XX:+UseCompactObjectHeaders -XX:G1PeriodicGCInterval=300000 -XX:+G1PeriodicGCInvokesConcurrent -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=35` — empirically selected over Generational ZGC after live 50-lane Ubuntu testing measured `2.36 GiB` RAM and `45.8%` CPU on G1GC vs. `6.54 GiB` RAM and `327.5%` CPU on ZGC, while `-XX:AOTCache` is omitted because OpenJDK 25 disables non-system class archiving under `org.sensorhub.utils.NativeClassLoader`).
 
 When pre-staging a server off-site (for example, on hotel Wi-Fi/DHCP with the site schematic in hand before traveling to an offline, no-DHCP portal):
 
@@ -313,10 +313,10 @@ strict browser-side prerequisites that do not apply to local PBKDF2 password sig
 1. **A domain name (not a raw IP literal):** Opening `https://198.51.100.10/` continues to support
    username + password sign-in (including phone-free facilities), but browsers disable WebAuthn on
    IPv4/IPv6 literals. Always open OSCAR via a domain name such as `https://oscar.local`,
-   `https://oscar.ubuntu`, or `https://oscar.win`. When operating **multiple OSCAR servers on the
+   `https://gate-north.site.internal`, or `https://gate-south.site.internal`. When operating **multiple OSCAR servers on the
    same LAN**, give each node its own distinct hostname during `init` (for example,
-   `sudo bash oscar.sh init --hostname oscar.ubuntu` on node 1 and
-   `.\oscar.bat init -Hostname oscar.win` on node 2) so host entries, TLS certificates, and Passkey
+   `sudo bash oscar.sh init --hostname gate-north.site.internal` on node 1 and
+   `.\oscar.bat init -Hostname gate-south.site.internal` on node 2) so host entries, TLS certificates, and Passkey
    relying-party IDs (`rpId`) never collide.
 2. **A trusted HTTPS certificate without bypassed browser warnings:** Clicking past an untrusted
    certificate warning puts Chrome, Edge, and Safari into a degraded TLS state that blocks Passkey
@@ -329,12 +329,12 @@ strict browser-side prerequisites that do not apply to local PBKDF2 password sig
     even when the LAN cable is unplugged.
   - *Whole-LAN (recommended for multiple laptops and phones):* Add Local DNS (`A`) records on the site
     router or internal DNS server mapping each node's hostname to its static LAN IP (for example,
-    `oscar.ubuntu -> 198.51.100.10` and `oscar.win -> 198.51.100.20`).
+    `gate-north.site.internal -> 198.51.100.10` and `gate-south.site.internal -> 198.51.100.20`).
   - *Per-workstation fallback (air-gapped LAN without router DNS access):* Map the hostname(s) in each
     client workstation's `hosts` file:
-    - macOS / Linux: `printf '198.51.100.10\toscar.ubuntu\n198.51.100.20\toscar.win\n' | sudo tee -a /etc/hosts`
+    - macOS / Linux: `printf '198.51.100.10\tgate-north.site.internal\n198.51.100.20\tgate-south.site.internal\n' | sudo tee -a /etc/hosts`
     - Windows (elevated PowerShell):
-      `Add-Content -Path C:\Windows\System32\drivers\etc\hosts -Value "198.51.100.10`toscar.ubuntu"; ipconfig /flushdns`
+      `Add-Content -Path C:\Windows\System32\drivers\etc\hosts -Value "198.51.100.10`tgate-north.site.internal"; ipconfig /flushdns`
 - **Step 2 — Issue an `<= 825`-day LAN Root-CA certificate when macOS/iOS clients or multiple nodes are present (optional on Windows/Linux-only single nodes):**
   Generate a one-time site Root CA (`oscar-lan-root-ca.crt`), sign an `820`-day leaf certificate
   containing all DNS and IP Subject Alternative Names (`SAN`s) for each node, and shred the Root CA
@@ -345,8 +345,8 @@ strict browser-side prerequisites that do not apply to local PBKDF2 password sig
     -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
     -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -keyout ca.key -out oscar-lan-root-ca.crt
-  openssl req -newkey rsa:3072 -nodes -subj "/CN=oscar.ubuntu" -keyout server.key -out server.csr
-  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:oscar.ubuntu,DNS:oscar.local,DNS:localhost,IP:198.51.100.10,IP:127.0.0.1\n' > server.ext
+  openssl req -newkey rsa:3072 -nodes -subj "/CN=gate-north.site.internal" -keyout server.key -out server.csr
+  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:gate-north.site.internal,DNS:oscar.local,DNS:localhost,IP:198.51.100.10,IP:127.0.0.1\n' > server.ext
   openssl x509 -req -in server.csr -CA oscar-lan-root-ca.crt -CAkey ca.key -CAcreateserial \
     -out leaf.crt -days 820 -sha256 -extfile server.ext
   cat leaf.crt oscar-lan-root-ca.crt > server.crt
@@ -354,11 +354,11 @@ strict browser-side prerequisites that do not apply to local PBKDF2 password sig
   ```
   Pass `--tls-mode import --certificate server.crt --private-key server.key` during `init`, or to
   rename an **existing** deployment without re-initializing or losing data: update
-  `OSCAR_HOSTNAME=oscar.ubuntu` in `.env`, copy `server.crt` and `server.key` into `tls/`, update
-  `127.0.0.1 oscar.ubuntu` in the host's `hosts` file, and run
+  `OSCAR_HOSTNAME=gate-north.site.internal` in `.env`, copy `server.crt` and `server.key` into `tls/`, update
+  `127.0.0.1 gate-north.site.internal` in the host's `hosts` file, and run
   `docker compose up -d --force-recreate gateway`.
 - **Step 3 — Trust the public certificate (`oscar-lan-root-ca.crt` or `tls/server.crt`) once on each client device:**
-  Use `certutil -addstore -f Root .\oscar-lan-root-ca.crt` on Windows, `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain oscar-lan-root-ca.crt` on macOS, or `update-ca-certificates` + `certutil -d "sql:$HOME/.pki/nssdb"` on Linux. One shared `oscar-lan-root-ca.crt` trusts every OSCAR node signed by that batch. Because WebAuthn scopes Passkeys to the exact domain (`rpId`), a Passkey enrolled at `https://oscar.ubuntu` signs in locally and across the LAN via `https://oscar.ubuntu`; if the same user also connects through a public Zero-Trust tunnel domain (`https://site.example.org`), they simply click **Add a Passkey or Security Key** once on that tunnel URL under the same OSCAR account.
+  Use `certutil -addstore -f Root .\oscar-lan-root-ca.crt` on Windows, `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain oscar-lan-root-ca.crt` on macOS, or `update-ca-certificates` + `certutil -d "sql:$HOME/.pki/nssdb"` on Linux. One shared `oscar-lan-root-ca.crt` trusts every OSCAR node signed by that batch. Because WebAuthn scopes Passkeys to the exact domain (`rpId`), a Passkey enrolled at `https://gate-north.site.internal` signs in locally and across the LAN via `https://gate-north.site.internal`; if the same user also connects through a public Zero-Trust tunnel domain (`https://site.example.org`), they simply click **Add a Passkey or Security Key** once on that tunnel URL under the same OSCAR account.
 
 For ordinary LAN operation, create a site DNS record pointing the configured hostname at the
 OSCAR host's static address. A per-workstation hosts entry is an acceptable isolated-test fallback,
@@ -775,20 +775,26 @@ and both named-volume ownership identities; only offline-capable `backup-verify`
 those live dependencies. Verification is still an acceptance mutation: it publishes/replaces
 `VERIFIED` and normalizes backup permissions, and may update the live catalog only after proving
 volume ownership.
-Fresh deployments default to backup mode `disabled`; backup, verification, restore, and the retired
-prune command fail with opt-in guidance until setup changes the mode to `single`. For a fresh
-database, the standard data lifecycle explicitly selects `PARQUET_PRIMARY`: all 22 allowlisted
-operational and evidentiary outputs (`gammaCounts`, `gammaThreshold`,
-`neutronCounts`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`,
-`status`, `emlContextual`, `emlScanContextual`, `emlAnalysis`, `dailyFile`, `connectionStatus`,
-`occupancyStatus`, `tamper`, `occupancy`, `adjudication`, `report`, `siteStatistics`,
-`nationalSummary`, `vehicleOcr`) commit first to LOGGED, UTC-aligned
-30-minute PostgreSQL staging children (with startup route reconciliation, retroactive Parquet
-migration, and `VACUUM (FULL, ANALYZE) ONLY obs` compaction for any legacy unarchived parent-table rows). A one-minute worker makes a closed child eligible after a five-minute safety delay; a
-detector timestamp more than five minutes ahead of the database receipt clock is rejected. After
-manifest-last activation, object re-hash, exact row/UUID parity, and population of `oscar_obs_latest`,
-`oscar_archive_schema` summary counters, and `oscar_event_locator`, OSCAR transactionally detaches
-and drops the complete child, retiring at most eight children per cycle. There is no three-day raw
+Fresh deployments default to backup mode `disabled`; backup, verification, restore, and manual
+pruning commands fail with opt-in guidance until setup changes the mode to `single`. For a fresh
+database, `PARQUET_PRIMARY` is the sole supported storage mode (`StorageMode.HOT_RETENTION` is
+`@Deprecated` and fails closed at startup; `:8444` `oscar-sandbox` runs `PARQUET_PRIMARY` with
+`enabled=false`): all **25** persisted operational, evidentiary, and mobile outputs (`gammaCounts`,
+`gammaThreshold`, `neutronCounts`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`,
+`foregroundReport`, `status`, `emlContextual`, `emlScanContextual`, `emlAnalysis`,
+`connectionStatus`, `occupancyStatus`, `tamper`, `occupancy`, `adjudication`, `report`,
+`siteStatistics`, `nationalSummary`, `vehicleOcr`, `location`, `alarm`,
+`KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport`) commit first via direct
+child multi-row batched inserts to LOGGED, UTC-aligned 30-minute PostgreSQL staging children, while
+`"dailyFile"` is short-circuited in `archive.liveOnlyOutputNames: ["dailyFile"]` (`0` PostgreSQL,
+WAL, or Parquet rows, streaming live over ConSys MQTT and served for both live-today and historical
+days via `DailyFileJournalService` `/buckets/dailyfiles/dailyfile-slice`). A one-minute worker makes
+a closed child eligible after a five-minute safety delay and streams rows zero-spill off
+`osg_*_time_id_asc_idx` (`0.00 MiB` temp spill); a detector timestamp more than five minutes ahead
+of the database receipt clock is rejected. After zero-temp-table `UNNEST + sha256` manifest-last
+activation, object re-hash, single-connection `verifyHotColdParity()` parity, and population of
+`oscar_obs_latest`, **26** `oscar_archive_schema` summary counters, and `oscar_event_locator`, OSCAR
+transactionally detaches and drops the complete child, retiring at most eight children per cycle. There is no three-day raw
 PostgreSQL overlap in this mode. The normal staging budget is at most 60 minutes, but this is an
 operational SLO rather than a hard deadline during backlog, failure, lock contention, or downtime.
 Static singleton configuration streams (`sensorLocation`, `adjudicationCodes`, `siteInfo`) remain in
