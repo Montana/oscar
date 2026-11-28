@@ -257,6 +257,16 @@ distributions{
             into("osh-node-oscar/lib") {
                 from 'third-party-drivers'
                 from project.configurations.runtimeClasspath
+                // Packaged OSCAR releases run inside Linux containers on both
+                // Ubuntu LTS and Windows 11 WSL 2. Exclude foreign OS/arch
+                // JavaCPP/FFmpeg native jars (~112 MiB) while preserving
+                // linux-x86_64 and linux-arm64 container support.
+                exclude '*-android-*.jar'
+                exclude '*-ios-*.jar'
+                exclude '*-macosx-*.jar'
+                exclude '*-windows-*.jar'
+                exclude '*-linux-ppc64le.jar'
+                exclude '*-linux-riscv64.jar'
             }
             // POSTGIS / DOCKER / SCRIPTS
             into('.') {

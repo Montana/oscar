@@ -137,11 +137,23 @@ services:
       - -c
       - shared_buffers=512MB
       - -c
+      - work_mem=32MB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=64
+      - -c
+      - io_method=worker
+      - -c
+      - io_max_workers=6
+      - -c
+      - io_combine_limit=256kB
+      - -c
       - max_wal_size=4GB
       - -c
       - checkpoint_timeout=15min
       - -c
-      - wal_compression=on
+      - wal_compression=lz4
       - -c
       - archive_mode=off
       - -c
