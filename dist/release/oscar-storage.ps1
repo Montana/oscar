@@ -2060,7 +2060,7 @@ printf 'PostgreSQL upgrade space check passed: cluster=%s KiB, required=%s KiB, 
             '--entrypoint', '/usr/local/bin/oscar-upgrade-pg-cluster',
             '--volume', "${stageVol}:/stage",
             '--volume', "${bootstrapPwFile}:/run/secrets/postgres_bootstrap_password:ro",
-            $pgImage, 'dump', $clusterMajor, '/stage')
+            $pgImage, 'dump', $clusterMajor, '/stage') | Out-Host
 
         Write-Host "Stopping PostgreSQL $clusterMajor cleanly before snapshotting PGDATA..."
         Invoke-External 'docker' @('stop', '--timeout', '60', $sourceCid) | Out-Null
@@ -2145,7 +2145,7 @@ actual=$(tr -d '[:space:]' </backup/PG_VERSION)
             '--volume', "${stageVol}:/stage",
             '--volume', "${bootstrapPwFile}:/run/secrets/postgres_bootstrap_password:ro",
             '--volume', "${appPwFile}:/run/secrets/oscar_db_password:ro",
-            $pgImage, 'restore', '/stage')
+            $pgImage, 'restore', '/stage') | Out-Host
 
         Invoke-External 'docker' @('stop', '--timeout', '60', $targetCid) | Out-Null
         & docker rm -f $targetCid *> $null
