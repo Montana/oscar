@@ -115,5 +115,5 @@ Both client and server flight recorders sanitize strings **at capture time** (`r
   - JSON/YAML/env key-value pairs matching `password`, `passwd`, `pwd`, `secret`, `api_key`, `*token`, `private_key`, or `passphrase`
   - Email addresses (`a***@example.org`)
 - **Never read or packaged under any mode:**
-  - `secrets/*` and `/run/secrets/*` (database, bootstrap, admin, backup, and Octelium tunnel token files)
+  - `secrets/*` and `/run/secrets/*` (database, bootstrap, admin, backup, and remote-access WireGuard tunnel key/state files)
   - `tls/*.key`, PEM private keys, and `.keystore/*`

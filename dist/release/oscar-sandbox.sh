@@ -111,7 +111,7 @@ is_bridge_enabled() {
     return 1
 }
 
-resolve_octelium_env() {
+resolve_tunnel_env() {
     local archive_dir storage_root parent
     archive_dir=$(env_value OSCAR_ARCHIVE_DIR '')
     if [[ -n $archive_dir && $archive_dir == /* ]]; then
@@ -120,21 +120,21 @@ resolve_octelium_env() {
         parent=$(CDPATH= cd -P -- "$script_dir/.." && pwd -P)
         storage_root="$parent/oscar-storage"
     fi
-    printf '%s/remote-access/octelium.env' "$storage_root"
+    printf '%s/remote-access/tunnel.env' "$storage_root"
 }
 
 resolve_remote_sandbox_info() {
     oct_domain=""
     oct_sandbox_url=""
-    local oct_env oct_enabled oct_service
-    oct_env=$(resolve_octelium_env)
-    [[ -f $oct_env ]] || return 0
-    oct_enabled=$(env_value OCTELIUM_ENABLED 'false' "$oct_env")
-    [[ ${oct_enabled,,} == "true" ]] || return 0
-    oct_domain=$(env_value OCTELIUM_DOMAIN '' "$oct_env")
-    oct_service=$(env_value OCTELIUM_SERVICE '' "$oct_env")
-    if [[ -n $oct_domain && -n $oct_service ]]; then
-        oct_sandbox_url="https://${oct_service}-sandbox.${oct_domain}"
+    local tunnel_env tunnel_enabled tunnel_service
+    tunnel_env=$(resolve_tunnel_env)
+    [[ -f $tunnel_env ]] || return 0
+    tunnel_enabled=$(env_value TUNNEL_ENABLED 'false' "$tunnel_env")
+    [[ ${tunnel_enabled,,} == "true" ]] || return 0
+    oct_domain=$(env_value TUNNEL_DOMAIN '' "$tunnel_env")
+    tunnel_service=$(env_value TUNNEL_SERVICE '' "$tunnel_env")
+    if [[ -n $oct_domain && -n $tunnel_service ]]; then
+        oct_sandbox_url="https://${tunnel_service}-sandbox.${oct_domain}"
     fi
 }
 

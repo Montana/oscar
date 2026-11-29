@@ -73,16 +73,15 @@ function Ensure-TunnelImage([string]$OscarVersion, [bool]$ForceRebuild = $false)
 
 function Invoke-TunnelCompose([string[]]$ComposeArgs) {
     $raDir = Get-RemoteAccessDir
-    $cfgFile = Join-Path $raDir 'octelium.env'
+    $cfgFile = Join-Path $raDir 'tunnel.env'
     if (-not (Test-Path -LiteralPath $cfgFile)) {
         Fail "Remote access is not configured ($cfgFile not found)."
     }
     $envFile = Join-Path $ScriptRoot '.env'
     $saved = @{}
     $keys = @(
-        'OSCAR_VERSION', 'OSCAR_TIMEZONE', 'OCTELIUM_DOMAIN', 'OCTELIUM_SERVICE',
-        'OCTELIUM_TOKEN_FILE', 'OCTELIUM_INSECURE_TLS', 'OCTELIUM_TUNNEL_MODE',
-        'OCTELIUM_IMPLEMENTATION', 'OCTELIUM_IP_MODE', 'OCTELIUM_SCOPE',
+        'OSCAR_VERSION', 'OSCAR_TIMEZONE', 'TUNNEL_DOMAIN', 'TUNNEL_SERVICE',
+        'TUNNEL_LOGIN_URL', 'TUNNEL_AUTH_KEY_FILE', 'TUNNEL_STATE_DIR',
         'OSCAR_WEBAUTHN_RP_ID', 'OSCAR_SANDBOX_PORT'
     )
     foreach ($k in $keys) {
@@ -93,20 +92,24 @@ function Invoke-TunnelCompose([string[]]$ComposeArgs) {
     $tz  = Get-EnvFileValue $envFile 'OSCAR_TIMEZONE'
     $env:OSCAR_VERSION = if ($ver) { $ver } else { 'local' }
     $env:OSCAR_TIMEZONE = if ($tz) { $tz } else { 'UTC' }
-    $env:OCTELIUM_DOMAIN = Get-EnvFileValue $cfgFile 'OCTELIUM_DOMAIN'
-    $env:OCTELIUM_SERVICE = Get-EnvFileValue $cfgFile 'OCTELIUM_SERVICE'
-    $env:OSCAR_WEBAUTHN_RP_ID = $env:OCTELIUM_DOMAIN
+    $env:TUNNEL_DOMAIN = Get-EnvFileValue $cfgFile 'TUNNEL_DOMAIN'
+    $env:TUNNEL_SERVICE = Get-EnvFileValue $cfgFile 'TUNNEL_SERVICE'
+    $loginUrl = Get-EnvFileValue $cfgFile 'TUNNEL_LOGIN_URL'
+    $env:TUNNEL_LOGIN_URL = if ($loginUrl) { $loginUrl } else { "https://vpn.$($env:TUNNEL_DOMAIN)" }
+    $env:OSCAR_WEBAUTHN_RP_ID = $env:TUNNEL_DOMAIN
     if (-not $env:OSCAR_SANDBOX_PORT) { $env:OSCAR_SANDBOX_PORT = '8444' }
-    $env:OCTELIUM_TOKEN_FILE = (Get-EnvFileValue $cfgFile 'OCTELIUM_TOKEN_FILE') -replace '\\', '/'
-    $insecure = Get-EnvFileValue $cfgFile 'OCTELIUM_INSECURE_TLS'
-    $tmode = Get-EnvFileValue $cfgFile 'OCTELIUM_TUNNEL_MODE'
-    $impl = Get-EnvFileValue $cfgFile 'OCTELIUM_IMPLEMENTATION'
-    $ipm = Get-EnvFileValue $cfgFile 'OCTELIUM_IP_MODE'
-    $env:OCTELIUM_INSECURE_TLS = if ($insecure) { $insecure } else { 'false' }
-    $env:OCTELIUM_TUNNEL_MODE = if ($tmode) { $tmode } else { 'wg' }
-    $env:OCTELIUM_IMPLEMENTATION = if ($impl) { $impl } else { 'gvisor' }
-    $env:OCTELIUM_IP_MODE = if ($ipm) { $ipm } else { 'v4' }
-    $env:OCTELIUM_SCOPE = Get-EnvFileValue $cfgFile 'OCTELIUM_SCOPE'
+
+    $keyFile = Get-EnvFileValue $cfgFile 'TUNNEL_AUTH_KEY_FILE'
+    if ([string]::IsNullOrWhiteSpace($keyFile)) { $keyFile = Join-Path $raDir 'tunnel-auth-key.txt' }
+    if (-not (Test-Path -LiteralPath $keyFile)) {
+        [System.IO.File]::WriteAllText($keyFile, '', [System.Text.UTF8Encoding]::new($false))
+    }
+    $stateDir = Get-EnvFileValue $cfgFile 'TUNNEL_STATE_DIR'
+    if ([string]::IsNullOrWhiteSpace($stateDir)) { $stateDir = Join-Path $raDir 'state' }
+    New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+
+    $env:TUNNEL_AUTH_KEY_FILE = $keyFile -replace '\\', '/'
+    $env:TUNNEL_STATE_DIR = $stateDir -replace '\\', '/'
 
     Push-Location $ScriptRoot
     $prevEap = $ErrorActionPreference
@@ -116,7 +119,7 @@ function Invoke-TunnelCompose([string[]]$ComposeArgs) {
             'compose', '--project-name', 'oscar',
             '--env-file', (Join-Path $ScriptRoot '.env'),
             '--file', (Join-Path $ScriptRoot 'compose.yaml'),
-            '--file', (Join-Path $ScriptRoot 'compose.octelium.yaml')
+            '--file', (Join-Path $ScriptRoot 'compose.tunnel.yaml')
         ) + $ComposeArgs)
         if ($LASTEXITCODE -ne 0) { Fail "Docker Compose tunnel command failed ($LASTEXITCODE)." }
     } finally {
@@ -130,7 +133,7 @@ function Invoke-TunnelCompose([string[]]$ComposeArgs) {
 }
 
 if ($env:OSCAR_STORAGE_TEST_MODE -eq '1' -and $env:OSCAR_REMOTE_ACCESS_TEST_ALLOW -ne '1') {
-    if ($Subcommand.ToLowerInvariant() -in @('enable', 'rotate-token', 'disable', 'sync', 'stop-if-enabled')) {
+    if ($Subcommand.ToLowerInvariant() -in @('enable', 'configure', 'rotate-key', 'rotate-token', 'disable', 'sync', 'stop-if-enabled')) {
         exit 0
     }
 }
@@ -138,93 +141,109 @@ if ($env:OSCAR_STORAGE_TEST_MODE -eq '1' -and $env:OSCAR_REMOTE_ACCESS_TEST_ALLO
 switch ($Subcommand.ToLowerInvariant()) {
     { $_ -in @('help', '--help', '-h') } {
         Write-Host @'
-OSCAR Remote Access Administration (Octelium Zero Trust Sidecar)
+OSCAR Remote Access Administration (Headscale / WireGuard Zero-Trust Sidecar)
 
-  .\oscar.bat remote-access enable -Domain <CLUSTER_DOMAIN> -Service <SERVICE_NAME> -TokenFile <PATH> [-InsecureTls] [-TunnelMode wg|quicv0]
+  .\oscar.bat remote-access enable -Domain <HUB_DOMAIN> -Service <SITE_SLUG> -AuthKeyFile <PATH> [-LoginUrl https://vpn.<HUB_DOMAIN>]
   .\oscar.bat remote-access status
   .\oscar.bat remote-access logs [-Tail 200] [-Follow]
-  .\oscar.bat remote-access rotate-token -TokenFile <PATH>
-  .\oscar.bat remote-access disable [-PurgeToken]
+  .\oscar.bat remote-access rotate-key -AuthKeyFile <PATH>
+  .\oscar.bat remote-access disable [-PurgeState]
 '@
     }
-    'enable' {
-        $domain = ''; $service = ''; $tokenFile = ''; $insecureTls = 'false'; $tunnelMode = 'wg'; $scope = ''
+    { $_ -in @('enable', 'configure') } {
+        $domain = ''; $service = ''; $keyFile = ''; $loginUrl = ''
         for ($i = 0; $i -lt $RemainingArgs.Count; $i++) {
             switch -Regex ($RemainingArgs[$i]) {
-                '^-{1,2}domain$'      { $i++; $domain = $RemainingArgs[$i] }
-                '^-{1,2}service$'     { $i++; $service = $RemainingArgs[$i] }
-                '^-{1,2}token-?file$' { $i++; $tokenFile = $RemainingArgs[$i] }
-                '^-{1,2}insecure-?tls$' { $insecureTls = 'true' }
-                '^-{1,2}tunnel-?mode$' { $i++; $tunnelMode = $RemainingArgs[$i] }
-                '^-{1,2}scope$'       { $i++; $scope = $RemainingArgs[$i] }
-                default               { Fail "Unknown option for remote-access enable: $($RemainingArgs[$i])" }
+                '^-{1,2}domain$'              { $i++; $domain = $RemainingArgs[$i] }
+                '^-{1,2}service$'             { $i++; $service = $RemainingArgs[$i] }
+                '^-{1,2}(auth-?key|token)-?file$' { $i++; $keyFile = $RemainingArgs[$i] }
+                '^-{1,2}login-?url$'          { $i++; $loginUrl = $RemainingArgs[$i] }
+                default                       { Fail "Unknown option for remote-access enable: $($RemainingArgs[$i])" }
             }
         }
-        if ([string]::IsNullOrWhiteSpace($domain))    { Fail '-Domain is required.' }
-        if ([string]::IsNullOrWhiteSpace($service))   { Fail '-Service is required.' }
-        if ([string]::IsNullOrWhiteSpace($tokenFile)) { Fail '-TokenFile is required.' }
+        if ([string]::IsNullOrWhiteSpace($domain))  { Fail '-Domain is required.' }
+        if ([string]::IsNullOrWhiteSpace($service)) { Fail '-Service is required.' }
+        if ([string]::IsNullOrWhiteSpace($keyFile)) { Fail '-AuthKeyFile is required.' }
         if ($domain -notmatch '^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$') { Fail "Invalid domain: $domain" }
         if ($service -notmatch '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$') { Fail "Invalid service slug: $service" }
-        if (-not (Test-Path -LiteralPath $tokenFile)) { Fail "Token file not found: $tokenFile" }
+        if ([string]::IsNullOrWhiteSpace($loginUrl)) { $loginUrl = "https://vpn.$domain" }
+        if ($loginUrl -notmatch '^https?://[A-Za-z0-9._:-]+(/.*)?$') { Fail "Invalid -LoginUrl: $loginUrl" }
+        if (-not (Test-Path -LiteralPath $keyFile)) { Fail "Auth key file not found: $keyFile" }
 
-        $rawToken = ([System.IO.File]::ReadAllText($tokenFile) -replace '[\r\n\s]', '')
-        if ([string]::IsNullOrWhiteSpace($rawToken)) { Fail 'Token file is empty.' }
+        $rawKey = ([System.IO.File]::ReadAllText($keyFile) -replace '[\r\n\s]', '')
+        if ([string]::IsNullOrWhiteSpace($rawKey)) { Fail 'Auth key file is empty.' }
 
         $raDir = Get-RemoteAccessDir
+        $stateDir = Join-Path $raDir 'state'
         New-Item -ItemType Directory -Force -Path $raDir | Out-Null
-        $tokenDest = Join-Path $raDir 'octelium-token.txt'
-        $cfgDest   = Join-Path $raDir 'octelium.env'
+        if (Test-Path -LiteralPath $stateDir) {
+            Remove-Item -LiteralPath $stateDir -Recurse -Force
+        }
+        New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
 
-        [System.IO.File]::WriteAllText($tokenDest, $rawToken, [System.Text.UTF8Encoding]::new($false))
+        $keyDest = Join-Path $raDir 'tunnel-auth-key.txt'
+        $cfgDest = Join-Path $raDir 'tunnel.env'
+
+        [System.IO.File]::WriteAllText($keyDest, $rawKey, [System.Text.UTF8Encoding]::new($false))
         $cfgLines = @(
-            "OCTELIUM_ENABLED=true",
-            "OCTELIUM_DOMAIN=$domain",
-            "OCTELIUM_SERVICE=$service",
-            "OCTELIUM_TOKEN_FILE=$($tokenDest -replace '\\', '/')",
-            "OCTELIUM_INSECURE_TLS=$insecureTls",
-            "OCTELIUM_TUNNEL_MODE=$tunnelMode",
-            "OCTELIUM_IMPLEMENTATION=gvisor",
-            "OCTELIUM_IP_MODE=v4",
-            "OCTELIUM_SCOPE=$scope"
+            "TUNNEL_ENABLED=true",
+            "TUNNEL_DOMAIN=$domain",
+            "TUNNEL_SERVICE=$service",
+            "TUNNEL_LOGIN_URL=$loginUrl",
+            "TUNNEL_AUTH_KEY_FILE=$($keyDest -replace '\\', '/')",
+            "TUNNEL_STATE_DIR=$($stateDir -replace '\\', '/')"
         )
         [System.IO.File]::WriteAllLines($cfgDest, $cfgLines, [System.Text.UTF8Encoding]::new($false))
 
         $ver = Get-EnvFileValue (Join-Path $ScriptRoot '.env') 'OSCAR_VERSION'
-        Ensure-TunnelImage $ver
-        Invoke-TunnelCompose @('up', '--detach', '--no-build', 'tunnel')
+        Ensure-TunnelImage $ver $true
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $existingId = (& docker ps -a -q --filter 'name=^/oscar-tunnel-1$' 2>$null)
+            if ($existingId) { & docker rm -f oscar-tunnel-1 *> $null }
+            $global:LASTEXITCODE = 0
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        Invoke-TunnelCompose @('up', '--detach', '--force-recreate', '--no-build', 'tunnel')
         $sbScript = Join-Path $ScriptRoot 'oscar-sandbox.ps1'
         if (Test-Path -LiteralPath $sbScript) {
             try { & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $sbScript poll-bridge *> $null } catch {}
         }
-        Write-Host "OSCAR Octelium tunnel enabled: https://$service.$domain"
-        Write-Host "Practice Sandbox tunnel ready: https://$service-sandbox.$domain"
+        Write-Host "OSCAR WireGuard Zero-Trust tunnel enabled: https://$service.$domain"
+        Write-Host "Practice Sandbox tunnel ready:             https://$service-sandbox.$domain"
     }
-    'rotate-token' {
-        $tokenFile = ''
+    { $_ -in @('rotate-key', 'rotate-token') } {
+        $keyFile = ''
         for ($i = 0; $i -lt $RemainingArgs.Count; $i++) {
-            if ($RemainingArgs[$i] -match '^-{1,2}token-?file$') { $i++; $tokenFile = $RemainingArgs[$i] }
+            if ($RemainingArgs[$i] -match '^-{1,2}(auth-?key|token)-?file$') { $i++; $keyFile = $RemainingArgs[$i] }
             else { Fail "Unknown option: $($RemainingArgs[$i])" }
         }
-        if ([string]::IsNullOrWhiteSpace($tokenFile) -or -not (Test-Path -LiteralPath $tokenFile)) {
-            Fail '-TokenFile must point to an existing file.'
+        if ([string]::IsNullOrWhiteSpace($keyFile) -or -not (Test-Path -LiteralPath $keyFile)) {
+            Fail '-AuthKeyFile must point to an existing file.'
         }
         $raDir = Get-RemoteAccessDir
-        $cfgFile = Join-Path $raDir 'octelium.env'
+        $cfgFile = Join-Path $raDir 'tunnel.env'
         if (-not (Test-Path -LiteralPath $cfgFile)) { Fail 'Remote access is not configured yet.' }
-        $rawToken = ([System.IO.File]::ReadAllText($tokenFile) -replace '[\r\n\s]', '')
-        [System.IO.File]::WriteAllText((Join-Path $raDir 'octelium-token.txt'), $rawToken, [System.Text.UTF8Encoding]::new($false))
-        if ((Get-EnvFileValue $cfgFile 'OCTELIUM_ENABLED') -eq 'true') {
+        $stateDir = Join-Path $raDir 'state'
+        if (Test-Path -LiteralPath $stateDir) { Remove-Item -LiteralPath $stateDir -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+
+        $rawKey = ([System.IO.File]::ReadAllText($keyFile) -replace '[\r\n\s]', '')
+        [System.IO.File]::WriteAllText((Join-Path $raDir 'tunnel-auth-key.txt'), $rawKey, [System.Text.UTF8Encoding]::new($false))
+        if ((Get-EnvFileValue $cfgFile 'TUNNEL_ENABLED') -eq 'true') {
             Invoke-TunnelCompose @('up', '--detach', '--force-recreate', '--no-build', 'tunnel')
         }
-        Write-Host 'Rotated Octelium authentication token and restarted tunnel.'
+        Write-Host 'Rotated WireGuard enrollment key and re-enrolled tunnel.'
     }
     'disable' {
         $purge = $false
         foreach ($arg in $RemainingArgs) {
-            if ($arg -match '^-{1,2}purge-?token$') { $purge = $true }
+            if ($arg -match '^-{1,2}purge-?(state|token)$') { $purge = $true }
         }
         $raDir = Get-RemoteAccessDir
-        $cfgFile = Join-Path $raDir 'octelium.env'
+        $cfgFile = Join-Path $raDir 'tunnel.env'
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
@@ -236,37 +255,55 @@ OSCAR Remote Access Administration (Octelium Zero Trust Sidecar)
         }
         if (Test-Path -LiteralPath $cfgFile) {
             $lines = [System.IO.File]::ReadAllLines($cfgFile) | ForEach-Object {
-                if ($_ -match '^OCTELIUM_ENABLED=') { 'OCTELIUM_ENABLED=false' } else { $_ }
+                if ($_ -match '^TUNNEL_ENABLED=') { 'TUNNEL_ENABLED=false' } else { $_ }
             }
             [System.IO.File]::WriteAllLines($cfgFile, $lines, [System.Text.UTF8Encoding]::new($false))
-            if ($purge) { Remove-Item -LiteralPath (Join-Path $raDir 'octelium-token.txt') -Force -ErrorAction SilentlyContinue }
+            if ($purge) {
+                Remove-Item -LiteralPath (Join-Path $raDir 'tunnel-auth-key.txt') -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath (Join-Path $raDir 'state') -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
         $sbScript = Join-Path $ScriptRoot 'oscar-sandbox.ps1'
         if (Test-Path -LiteralPath $sbScript) {
             try { & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $sbScript poll-bridge *> $null } catch {}
         }
-        Write-Host 'OSCAR Octelium remote-access tunnel disabled.'
+        Write-Host 'OSCAR WireGuard remote-access tunnel disabled.'
     }
     'status' {
         $raDir = Get-RemoteAccessDir
-        $cfgFile = Join-Path $raDir 'octelium.env'
+        $cfgFile = Join-Path $raDir 'tunnel.env'
         if (-not (Test-Path -LiteralPath $cfgFile)) {
-            Write-Host 'Remote Access (Octelium): disabled (not configured)'
+            Write-Host 'Remote Access (Headscale/WireGuard): disabled (not configured)'
             exit 0
         }
-        $enabled = Get-EnvFileValue $cfgFile 'OCTELIUM_ENABLED'
-        $domain  = Get-EnvFileValue $cfgFile 'OCTELIUM_DOMAIN'
-        $service = Get-EnvFileValue $cfgFile 'OCTELIUM_SERVICE'
-        Write-Host "Remote Access (Octelium): $enabled"
-        Write-Host "Public Service URL:       https://$service.$domain"
-        Write-Host "Sandbox Service URL:      https://$service-sandbox.$domain"
-        & docker ps --filter 'name=^/oscar-tunnel-1$' --format 'Tunnel Container:         {{.Names}} ({{.Status}})'
+        $enabled  = Get-EnvFileValue $cfgFile 'TUNNEL_ENABLED'
+        $domain   = Get-EnvFileValue $cfgFile 'TUNNEL_DOMAIN'
+        $service  = Get-EnvFileValue $cfgFile 'TUNNEL_SERVICE'
+        $loginUrl = Get-EnvFileValue $cfgFile 'TUNNEL_LOGIN_URL'
+        if ([string]::IsNullOrWhiteSpace($loginUrl)) { $loginUrl = "https://vpn.$domain" }
+        Write-Host "Remote Access (Headscale/WireGuard): $enabled"
+        Write-Host "Control Plane URL:                   $loginUrl"
+        Write-Host "Public Service URL:                  https://$service.$domain"
+        Write-Host "Sandbox Service URL:                 https://$service-sandbox.$domain"
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & docker ps --filter 'name=^/oscar-tunnel-1$' --format 'Tunnel Container:                    {{.Names}} ({{.Status}})'
+            $runningId = (& docker ps -q --filter 'name=^/oscar-tunnel-1$' 2>$null)
+            if ($runningId) {
+                Write-Host 'WireGuard Mesh Status:'
+                & docker exec oscar-tunnel-1 tailscale --socket=/tmp/tunnel/tailscaled.sock status 2>$null
+            }
+            $global:LASTEXITCODE = 0
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
     }
     'logs' {
         $tail = '200'; $follow = $false
         for ($i = 0; $i -lt $RemainingArgs.Count; $i++) {
             switch -Regex ($RemainingArgs[$i]) {
-                '^-{1,2}tail$'   { $i++; $tail = $RemainingArgs[$i] }
+                '^-{1,2}tail$'       { $i++; $tail = $RemainingArgs[$i] }
                 '^-{1,2}(follow|f)$' { $follow = $true }
             }
         }
@@ -281,8 +318,8 @@ OSCAR Remote Access Administration (Octelium Zero Trust Sidecar)
             if ($arg -match '^-{1,2}rebuild$') { $rebuild = $true }
         }
         $raDir = Get-RemoteAccessDir
-        $cfgFile = Join-Path $raDir 'octelium.env'
-        if ((Test-Path -LiteralPath $cfgFile) -and (Get-EnvFileValue $cfgFile 'OCTELIUM_ENABLED') -eq 'true') {
+        $cfgFile = Join-Path $raDir 'tunnel.env'
+        if ((Test-Path -LiteralPath $cfgFile) -and (Get-EnvFileValue $cfgFile 'TUNNEL_ENABLED') -eq 'true') {
             $ver = Get-EnvFileValue (Join-Path $ScriptRoot '.env') 'OSCAR_VERSION'
             Ensure-TunnelImage $ver $rebuild
             Invoke-TunnelCompose @('up', '--detach', '--force-recreate', '--no-build', 'tunnel')
@@ -294,15 +331,15 @@ OSCAR Remote Access Administration (Octelium Zero Trust Sidecar)
     }
     'stop-if-enabled' {
         $raDir = Get-RemoteAccessDir
-        $cfgFile = Join-Path $raDir 'octelium.env'
+        $cfgFile = Join-Path $raDir 'tunnel.env'
         if (-not (Test-Path -LiteralPath $cfgFile)) {
             exit 0
         }
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            $runningId = (& docker ps -q --filter 'name=^/oscar-tunnel-1$' 2>$null)
-            if ($runningId) { & docker stop oscar-tunnel-1 *> $null }
+            $running = (& docker ps -q --filter 'name=^/oscar-tunnel-1$' 2>$null)
+            if ($running) { & docker stop oscar-tunnel-1 *> $null }
             $global:LASTEXITCODE = 0
         } finally {
             $ErrorActionPreference = $prevEap

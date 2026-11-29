@@ -1,41 +1,42 @@
 #!/bin/sh
 set -eu
 
-TOKEN_FILE="${OCTELIUM_TOKEN_MOUNT:-/run/secrets/octelium_auth_token}"
+KEY_FILE="${TUNNEL_AUTH_KEY_MOUNT:-/run/secrets/tunnel_auth_key}"
 SANDBOX_PORT="${OSCAR_SANDBOX_PORT:-8444}"
+STATE_ROOT="/var/lib/tailscale"
+NODE_STATE_DIR="${STATE_ROOT}/node"
+STATE_FILE="${NODE_STATE_DIR}/tailscaled.state"
+SOCKET_PATH="/tmp/tunnel/tailscaled.sock"
 
-if [ -z "${OCTELIUM_DOMAIN:-}" ]; then
-    echo "ERROR: OCTELIUM_DOMAIN is required." >&2
+if [ -z "${TUNNEL_DOMAIN:-}" ]; then
+    echo "ERROR: TUNNEL_DOMAIN is required." >&2
     exit 1
 fi
 
-if [ -z "${OCTELIUM_SERVICE:-}" ]; then
-    echo "ERROR: OCTELIUM_SERVICE is required." >&2
+if [ -z "${TUNNEL_SERVICE:-}" ]; then
+    echo "ERROR: TUNNEL_SERVICE is required." >&2
     exit 1
 fi
 
-if [ ! -s "${TOKEN_FILE}" ]; then
-    echo "ERROR: Octelium authentication token file is missing or empty at ${TOKEN_FILE}." >&2
-    exit 1
-fi
+LOGIN_URL="${TUNNEL_LOGIN_URL:-https://vpn.${TUNNEL_DOMAIN}}"
 
 case "${SANDBOX_PORT}" in
     ''|*[!0-9]*) SANDBOX_PORT=8444 ;;
 esac
 
 mkdir -p \
-    /tmp/octelium/home \
-    /tmp/octelium/nginx/body \
-    /tmp/octelium/nginx/proxy \
-    /tmp/octelium/nginx/fastcgi \
-    /tmp/octelium/nginx/uwsgi \
-    /tmp/octelium/nginx/scgi \
-    /tmp/octelium/nginx/html
-chmod 0700 /tmp/octelium/home /tmp/octelium/nginx
+    /tmp/tunnel/nginx/body \
+    /tmp/tunnel/nginx/proxy \
+    /tmp/tunnel/nginx/fastcgi \
+    /tmp/tunnel/nginx/uwsgi \
+    /tmp/tunnel/nginx/scgi \
+    /tmp/tunnel/nginx/html \
+    "${NODE_STATE_DIR}"
+chmod 0700 /tmp/tunnel/nginx "${NODE_STATE_DIR}" 2>/dev/null || true
 
-LIVE_URL="https://${OCTELIUM_SERVICE}.${OCTELIUM_DOMAIN}"
+LIVE_URL="https://${TUNNEL_SERVICE}.${TUNNEL_DOMAIN}"
 
-cat >/tmp/octelium/nginx/html/__oscar_sandbox_offline.html <<EOF
+cat >/tmp/tunnel/nginx/html/__oscar_sandbox_offline.html <<EOF
 <!doctype html>
 <html lang="en">
 <head>
@@ -62,7 +63,7 @@ cat >/tmp/octelium/nginx/html/__oscar_sandbox_offline.html <<EOF
     <p>OSCAR's isolated Practice Sandbox automatically shuts down and wipes all disposable practice volumes after 120 minutes (or when stopped) so server memory is never held overnight.</p>
     <p>To start a fresh 120-minute practice session in 1 click, open the live OSCAR console, click <strong>Guided Walkthrough</strong> (or <strong>Help ?</strong>), and click <strong>Launch Practice Sandbox</strong>.</p>
     <div class="actions">
-      <a class="primary" href="${LIVE_URL}">Open Live OSCAR Console (${OCTELIUM_SERVICE}.${OCTELIUM_DOMAIN})</a>
+      <a class="primary" href="${LIVE_URL}">Open Live OSCAR Console (${TUNNEL_SERVICE}.${TUNNEL_DOMAIN})</a>
       <button type="button" class="secondary" onclick="window.location.reload()">Reload Page</button>
     </div>
   </main>
@@ -70,9 +71,9 @@ cat >/tmp/octelium/nginx/html/__oscar_sandbox_offline.html <<EOF
 </html>
 EOF
 
-cat >/tmp/octelium/nginx/nginx.conf <<EOF
+cat >/tmp/tunnel/nginx/nginx.conf <<EOF
 worker_processes 1;
-pid /tmp/octelium/nginx/nginx.pid;
+pid /tmp/tunnel/nginx/nginx.pid;
 error_log /dev/stderr warn;
 
 events {
@@ -84,11 +85,11 @@ http {
     default_type application/octet-stream;
     access_log off;
 
-    client_body_temp_path /tmp/octelium/nginx/body;
-    proxy_temp_path /tmp/octelium/nginx/proxy;
-    fastcgi_temp_path /tmp/octelium/nginx/fastcgi;
-    uwsgi_temp_path /tmp/octelium/nginx/uwsgi;
-    scgi_temp_path /tmp/octelium/nginx/scgi;
+    client_body_temp_path /tmp/tunnel/nginx/body;
+    proxy_temp_path /tmp/tunnel/nginx/proxy;
+    fastcgi_temp_path /tmp/tunnel/nginx/fastcgi;
+    uwsgi_temp_path /tmp/tunnel/nginx/uwsgi;
+    scgi_temp_path /tmp/tunnel/nginx/scgi;
 
     map \$http_upgrade \$connection_upgrade {
         default upgrade;
@@ -109,7 +110,7 @@ http {
 
         location = /__oscar_sandbox_offline.html {
             internal;
-            root /tmp/octelium/nginx/html;
+            root /tmp/tunnel/nginx/html;
             add_header Cache-Control "no-store" always;
         }
 
@@ -133,33 +134,77 @@ http {
 }
 EOF
 
-nginx -t -p /tmp/octelium/nginx -c /tmp/octelium/nginx/nginx.conf -e /dev/stderr >/dev/null 2>&1
-nginx -p /tmp/octelium/nginx -c /tmp/octelium/nginx/nginx.conf -e /dev/stderr
+nginx -t -p /tmp/tunnel/nginx -c /tmp/tunnel/nginx/nginx.conf -e /dev/stderr >/dev/null 2>&1
+nginx -p /tmp/tunnel/nginx -c /tmp/tunnel/nginx/nginx.conf -e /dev/stderr
 
-export HOME=/tmp/octelium/home
-export OCTELIUM_SKIP_MESSAGES=true
-if [ "${OCTELIUM_INSECURE_TLS:-false}" = "true" ]; then
-    export OCTELIUM_INSECURE_TLS=true
+# Support restored flat tailscaled.state file copied into /var/lib/tailscale/tailscaled.state
+if [ ! -s "${STATE_FILE}" ] && [ -s "${STATE_ROOT}/tailscaled.state" ]; then
+    cp "${STATE_ROOT}/tailscaled.state" "${STATE_FILE}"
+    chmod 0600 "${STATE_FILE}" 2>/dev/null || true
 fi
 
-# Strip surrounding whitespace/newlines into a private tmpfs copy so tokens saved with trailing newlines authenticate cleanly.
-CLEAN_TOKEN="/tmp/octelium/home/auth.token"
-tr -d '\r\n ' < "${TOKEN_FILE}" > "${CLEAN_TOKEN}"
-chmod 0600 "${CLEAN_TOKEN}"
-
-set -- /usr/local/bin/octelium connect \
-    --domain "${OCTELIUM_DOMAIN}" \
-    --homedir /tmp/octelium/home \
-    --implementation "${OCTELIUM_IMPLEMENTATION:-gvisor}" \
-    --ip-mode "${OCTELIUM_IP_MODE:-v4}" \
-    --tunnel-mode "${OCTELIUM_TUNNEL_MODE:-wg}" \
-    --no-dns \
-    --serve-all \
-    --auth-token-file "${CLEAN_TOKEN}" \
-    --logout
-
-if [ -n "${OCTELIUM_SCOPE:-}" ]; then
-    set -- "$@" --scope "${OCTELIUM_SCOPE}"
+HAD_STATE=0
+if [ -s "${STATE_FILE}" ]; then
+    HAD_STATE=1
 fi
 
-exec "$@"
+/usr/local/bin/tailscaled \
+    --tun=userspace-networking \
+    --statedir="${NODE_STATE_DIR}" \
+    --socket="${SOCKET_PATH}" \
+    --no-logs-no-support &
+TS_PID=$!
+
+cleanup() {
+    kill "${TS_PID}" 2>/dev/null || true
+    nginx -p /tmp/tunnel/nginx -c /tmp/tunnel/nginx/nginx.conf -s quit 2>/dev/null || true
+    wait "${TS_PID}" 2>/dev/null || true
+}
+trap cleanup TERM INT
+
+READY=0
+for _ in $(seq 1 40); do
+    if [ -S "${SOCKET_PATH}" ]; then
+        READY=1
+        break
+    fi
+    sleep 0.5
+done
+if [ "${READY}" -ne 1 ]; then
+    echo "ERROR: tailscaled control socket did not appear at ${SOCKET_PATH}." >&2
+    exit 1
+fi
+
+NODE_HOSTNAME="oscar-${TUNNEL_SERVICE}"
+
+NEEDS_LOGIN=0
+if [ "${HAD_STATE}" -eq 0 ] || /usr/local/bin/tailscale --socket="${SOCKET_PATH}" status --json 2>/dev/null | grep -Eq '"BackendState"[[:space:]]*:[[:space:]]*"NeedsLogin"'; then
+    NEEDS_LOGIN=1
+fi
+
+if [ "${NEEDS_LOGIN}" -eq 1 ] && [ -s "${KEY_FILE}" ]; then
+    CLEAN_KEY="/tmp/tunnel/auth.key"
+    tr -d '\r\n ' < "${KEY_FILE}" > "${CLEAN_KEY}"
+    chmod 0600 "${CLEAN_KEY}"
+    /usr/local/bin/tailscale --socket="${SOCKET_PATH}" up \
+        --login-server="${LOGIN_URL}" \
+        --hostname="${NODE_HOSTNAME}" \
+        --accept-dns=false \
+        --auth-key="file:${CLEAN_KEY}"
+    rm -f "${CLEAN_KEY}"
+elif [ "${HAD_STATE}" -eq 1 ]; then
+    /usr/local/bin/tailscale --socket="${SOCKET_PATH}" up \
+        --login-server="${LOGIN_URL}" \
+        --hostname="${NODE_HOSTNAME}" \
+        --accept-dns=false
+else
+    echo "ERROR: Neither existing Tailscale node state (${STATE_FILE}) nor enrollment auth key (${KEY_FILE}) was found." >&2
+    exit 1
+fi
+
+# Expose OSCAR's HTTPS gateway (:443) and Practice Sandbox proxy (:18444) strictly inside
+# the Headscale WireGuard mesh (enforced by Headscale Hub-and-Spoke ACLs).
+/usr/local/bin/tailscale --socket="${SOCKET_PATH}" serve --bg --tcp=443 tcp://gateway:8443
+/usr/local/bin/tailscale --socket="${SOCKET_PATH}" serve --bg --tcp=18444 tcp://127.0.0.1:18444
+
+wait "${TS_PID}"

@@ -280,7 +280,7 @@ distributions{
                 include 'DEPLOYMENT.md'
                 include 'QUICKSTART.md'
                 include 'compose.yaml'
-                include 'compose.octelium.yaml'
+                include 'compose.tunnel.yaml'
                 include 'compose.rpm-proxy.yaml'
                 include 'compose.sandbox.yaml'
                 include 'configure-ubuntu-host.sh'

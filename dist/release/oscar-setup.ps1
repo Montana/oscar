@@ -1105,22 +1105,22 @@ function Invoke-Compose([string[]]$Arguments) {
     $hadRpId = Test-Path -LiteralPath 'Env:OSCAR_WEBAUTHN_RP_ID'
     $prevRpId = if ($hadRpId) { $env:OSCAR_WEBAUTHN_RP_ID } else { '' }
     try {
-        $octRpId = ''
+        $tunnelRpId = ''
         $archiveDir = Get-ConfiguredEnvValue 'OSCAR_ARCHIVE_DIR'
         $storageRoot = if (-not [string]::IsNullOrWhiteSpace($archiveDir)) { Split-Path -Parent $archiveDir } else { Join-Path (Split-Path -Parent $ScriptRoot) 'oscar-storage' }
-        $octEnv = Join-Path $storageRoot 'remote-access\octelium.env'
-        if (Test-Path -LiteralPath $octEnv) {
-            $octEnabled = ''
-            $octDomain = ''
-            foreach ($line in [System.IO.File]::ReadAllLines($octEnv)) {
-                if ($line -match '^OCTELIUM_ENABLED=(.*)$') { $octEnabled = $Matches[1].Trim() }
-                elseif ($line -match '^OCTELIUM_DOMAIN=(.*)$') { $octDomain = $Matches[1].Trim() }
+        $tunnelEnv = Join-Path $storageRoot 'remote-access\tunnel.env'
+        if (Test-Path -LiteralPath $tunnelEnv) {
+            $tunnelEnabled = ''
+            $tunnelDomain = ''
+            foreach ($line in [System.IO.File]::ReadAllLines($tunnelEnv)) {
+                if ($line -match '^TUNNEL_ENABLED=(.*)$') { $tunnelEnabled = $Matches[1].Trim() }
+                elseif ($line -match '^TUNNEL_DOMAIN=(.*)$') { $tunnelDomain = $Matches[1].Trim() }
             }
-            if ($octEnabled -eq 'true' -and -not [string]::IsNullOrWhiteSpace($octDomain)) {
-                $octRpId = $octDomain
+            if ($tunnelEnabled -eq 'true' -and -not [string]::IsNullOrWhiteSpace($tunnelDomain)) {
+                $tunnelRpId = $tunnelDomain
             }
         }
-        $env:OSCAR_WEBAUTHN_RP_ID = $octRpId
+        $env:OSCAR_WEBAUTHN_RP_ID = $tunnelRpId
         Invoke-External 'docker' (@(
             'compose', '--project-name', 'oscar', '--env-file', (Join-Path $ScriptRoot '.env'),
             '--file', (Join-Path $ScriptRoot 'compose.yaml')) + $Arguments)

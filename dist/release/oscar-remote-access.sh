@@ -38,6 +38,11 @@ valid_service_slug() {
     [[ $value =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
 }
 
+valid_login_url() {
+    local value=$1
+    [[ $value =~ ^https?://[A-Za-z0-9._:-]+(/.*)?$ ]]
+}
+
 read_kv_file() {
     local file=$1 key=$2
     [[ -f $file ]] || return 0
@@ -45,41 +50,47 @@ read_kv_file() {
 }
 
 run_tunnel_compose() {
-    local ra_dir config_file oscar_version oscar_tz domain service token_file insecure_tls tunnel_mode impl ip_mode scope
+    local ra_dir config_file oscar_version oscar_tz domain service key_file state_dir login_url
     ra_dir=$(resolve_remote_access_dir)
-    config_file="$ra_dir/octelium.env"
+    config_file="$ra_dir/tunnel.env"
     [[ -f $config_file ]] || fail "Remote access is not configured ($config_file not found)."
 
     oscar_version=$(get_env_value OSCAR_VERSION)
     oscar_tz=$(get_env_value OSCAR_TIMEZONE)
-    domain=$(read_kv_file "$config_file" OCTELIUM_DOMAIN)
-    service=$(read_kv_file "$config_file" OCTELIUM_SERVICE)
-    token_file=$(read_kv_file "$config_file" OCTELIUM_TOKEN_FILE)
-    insecure_tls=$(read_kv_file "$config_file" OCTELIUM_INSECURE_TLS)
-    tunnel_mode=$(read_kv_file "$config_file" OCTELIUM_TUNNEL_MODE)
-    impl=$(read_kv_file "$config_file" OCTELIUM_IMPLEMENTATION)
-    ip_mode=$(read_kv_file "$config_file" OCTELIUM_IP_MODE)
-    scope=$(read_kv_file "$config_file" OCTELIUM_SCOPE)
+    domain=$(read_kv_file "$config_file" TUNNEL_DOMAIN)
+    service=$(read_kv_file "$config_file" TUNNEL_SERVICE)
+    key_file=$(read_kv_file "$config_file" TUNNEL_AUTH_KEY_FILE)
+    state_dir=$(read_kv_file "$config_file" TUNNEL_STATE_DIR)
+    login_url=$(read_kv_file "$config_file" TUNNEL_LOGIN_URL)
+
+    [[ -n $key_file ]] || key_file="$ra_dir/tunnel-auth-key.txt"
+    [[ -n $state_dir ]] || state_dir="$ra_dir/state"
+    [[ -n $login_url ]] || login_url="https://vpn.$domain"
+
+    install -d -m 0700 "$state_dir"
+    chown 10002:10002 "$state_dir" 2>/dev/null || chmod 0777 "$state_dir" 2>/dev/null || true
+    if [[ ! -f $key_file ]]; then
+        : >"$key_file"
+        chown 10002:10002 "$key_file" 2>/dev/null || chmod 0644 "$key_file" 2>/dev/null || true
+        chmod 0400 "$key_file" 2>/dev/null || true
+    fi
 
     (
         cd "$script_dir"
         env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_ENV_FILES -u COMPOSE_PROFILES \
             OSCAR_VERSION="${oscar_version:-local}" \
             OSCAR_TIMEZONE="${oscar_tz:-UTC}" \
-            OCTELIUM_DOMAIN="$domain" \
-            OCTELIUM_SERVICE="$service" \
-            OCTELIUM_TOKEN_FILE="$token_file" \
-            OCTELIUM_INSECURE_TLS="${insecure_tls:-false}" \
-            OCTELIUM_TUNNEL_MODE="${tunnel_mode:-wg}" \
-            OCTELIUM_IMPLEMENTATION="${impl:-gvisor}" \
-            OCTELIUM_IP_MODE="${ip_mode:-v4}" \
-            OCTELIUM_SCOPE="${scope:-}" \
+            TUNNEL_DOMAIN="$domain" \
+            TUNNEL_SERVICE="$service" \
+            TUNNEL_LOGIN_URL="$login_url" \
+            TUNNEL_AUTH_KEY_FILE="$key_file" \
+            TUNNEL_STATE_DIR="$state_dir" \
             OSCAR_WEBAUTHN_RP_ID="$domain" \
             OSCAR_SANDBOX_PORT="${OSCAR_SANDBOX_PORT:-8444}" \
             docker compose --project-name oscar \
                 --env-file "$script_dir/.env" \
                 --file "$script_dir/compose.yaml" \
-                --file "$script_dir/compose.octelium.yaml" \
+                --file "$script_dir/compose.tunnel.yaml" \
                 "$@"
     )
 }
@@ -113,16 +124,14 @@ ensure_tunnel_image() {
 
 print_usage() {
     cat <<'EOF'
-OSCAR Remote Access Administration (Octelium Zero Trust Sidecar)
+OSCAR Remote Access Administration (Headscale / WireGuard Zero-Trust Sidecar)
 
-  sudo ./oscar.sh remote-access enable --domain <CLUSTER_DOMAIN> --service <SERVICE_NAME> --token-file <PATH>
-      [--insecure-tls] [--tunnel-mode wg|quicv0] [--scope <SCOPE>]
+  sudo ./oscar.sh remote-access enable --domain <HUB_DOMAIN> --service <SITE_SLUG> --auth-key-file <PATH>
+      [--login-url https://vpn.<HUB_DOMAIN>]
   sudo ./oscar.sh remote-access status
   sudo ./oscar.sh remote-access logs [--tail 200] [--follow]
-  sudo ./oscar.sh remote-access rotate-token --token-file <PATH>
-  sudo ./oscar.sh remote-access disable [--purge-token]
-  ./oscar.sh remote-access hub-manifest --domain <CLUSTER_DOMAIN> --service <SERVICE_NAME>
-      [--workload-user <USER>] [--display-name <NAME>] [--output <FILE>]
+  sudo ./oscar.sh remote-access rotate-key --auth-key-file <PATH>
+  sudo ./oscar.sh remote-access disable [--purge-state]
 EOF
 }
 
@@ -131,7 +140,7 @@ shift || true
 
 if [[ ${OSCAR_STORAGE_TEST_MODE:-0} == 1 && ${OSCAR_REMOTE_ACCESS_TEST_ALLOW:-0} != 1 ]]; then
     case "$subcommand" in
-        enable|rotate-token|disable|sync|stop-if-enabled)
+        enable|configure|rotate-key|rotate-token|disable|sync|stop-if-enabled)
             exit 0
             ;;
     esac
@@ -141,108 +150,115 @@ case "$subcommand" in
     help|--help|-h)
         print_usage
         ;;
-    enable)
+    enable|configure)
         domain=""
         service=""
-        src_token_file=""
-        insecure_tls="false"
-        tunnel_mode="wg"
-        scope=""
+        src_key_file=""
+        login_url=""
         while (($# > 0)); do
             case "$1" in
                 --domain) domain=${2:?missing --domain value}; shift 2 ;;
                 --service) service=${2:?missing --service value}; shift 2 ;;
-                --token-file) src_token_file=${2:?missing --token-file path}; shift 2 ;;
-                --insecure-tls) insecure_tls="true"; shift ;;
-                --tunnel-mode) tunnel_mode=${2:?missing --tunnel-mode value}; shift 2 ;;
-                --scope) scope=${2:?missing --scope value}; shift 2 ;;
+                --auth-key-file|--token-file) src_key_file=${2:?missing --auth-key-file path}; shift 2 ;;
+                --login-url) login_url=${2:?missing --login-url value}; shift 2 ;;
                 *) fail "Unknown option for remote-access enable: $1" ;;
             esac
         done
         [[ -n $domain ]] || fail "--domain is required."
         [[ -n $service ]] || fail "--service is required."
-        [[ -n $src_token_file ]] || fail "--token-file is required."
-        valid_dns_name "$domain" || fail "Invalid Octelium cluster domain: $domain"
+        [[ -n $src_key_file ]] || fail "--auth-key-file is required."
+        valid_dns_name "$domain" || fail "Invalid Hub domain: $domain"
         valid_service_slug "$service" || fail "Service name must be 1-63 lowercase letters, digits, or hyphens: $service"
-        [[ $tunnel_mode == wg || $tunnel_mode == wireguard || $tunnel_mode == quicv0 ]] ||
-            fail "--tunnel-mode must be wg or quicv0."
-        [[ -f $src_token_file && ! -L $src_token_file && -s $src_token_file ]] ||
-            fail "Token file must be a non-empty regular file: $src_token_file"
+        [[ -n $login_url ]] || login_url="https://vpn.$domain"
+        valid_login_url "$login_url" || fail "Invalid --login-url: $login_url"
+        [[ -f $src_key_file && ! -L $src_key_file && -s $src_key_file ]] ||
+            fail "Auth key file must be a non-empty regular file: $src_key_file"
 
         ra_dir=$(resolve_remote_access_dir)
-        install -d -m 0700 "$ra_dir"
-        token_dest="$ra_dir/octelium-token.txt"
-        config_dest="$ra_dir/octelium.env"
+        state_dir="$ra_dir/state"
+        install -d -m 0700 "$ra_dir" "$state_dir"
+        key_dest="$ra_dir/tunnel-auth-key.txt"
+        config_dest="$ra_dir/tunnel.env"
+
+        # Reset prior node state on fresh enrollment so the new pre-auth key registers cleanly.
+        rm -rf -- "$state_dir/node" "$state_dir/tailscaled.state"
+        chown 10002:10002 "$state_dir" 2>/dev/null || chmod 0777 "$state_dir" 2>/dev/null || true
 
         umask 0077
-        tr -d '\r\n ' <"$src_token_file" >"$token_dest.tmp"
-        [[ -s $token_dest.tmp ]] || { rm -f "$token_dest.tmp"; fail "Token file contained only whitespace."; }
-        chown 10002:10002 "$token_dest.tmp" 2>/dev/null || chmod 0644 "$token_dest.tmp"
-        chmod 0400 "$token_dest.tmp" 2>/dev/null || true
-        mv -f "$token_dest.tmp" "$token_dest"
+        tr -d '\r\n ' <"$src_key_file" >"$key_dest.tmp"
+        [[ -s $key_dest.tmp ]] || { rm -f "$key_dest.tmp"; fail "Auth key file contained only whitespace."; }
+        chown 10002:10002 "$key_dest.tmp" 2>/dev/null || chmod 0644 "$key_dest.tmp"
+        chmod 0400 "$key_dest.tmp" 2>/dev/null || true
+        mv -f "$key_dest.tmp" "$key_dest"
 
         cat >"$config_dest.tmp" <<EOF
-OCTELIUM_ENABLED=true
-OCTELIUM_DOMAIN=$domain
-OCTELIUM_SERVICE=$service
-OCTELIUM_TOKEN_FILE=$token_dest
-OCTELIUM_INSECURE_TLS=$insecure_tls
-OCTELIUM_TUNNEL_MODE=$tunnel_mode
-OCTELIUM_IMPLEMENTATION=gvisor
-OCTELIUM_IP_MODE=v4
-OCTELIUM_SCOPE=$scope
+TUNNEL_ENABLED=true
+TUNNEL_DOMAIN=$domain
+TUNNEL_SERVICE=$service
+TUNNEL_LOGIN_URL=$login_url
+TUNNEL_AUTH_KEY_FILE=$key_dest
+TUNNEL_STATE_DIR=$state_dir
 EOF
         chmod 0600 "$config_dest.tmp"
         mv -f "$config_dest.tmp" "$config_dest"
 
-        ensure_tunnel_image
-        run_tunnel_compose up --detach --no-build tunnel
+        ensure_tunnel_image true
+        docker rm -f oscar-tunnel-1 >/dev/null 2>&1 || true
+        run_tunnel_compose up --detach --force-recreate --no-build tunnel
         if [[ -f $script_dir/oscar-sandbox.sh ]]; then
             bash "$script_dir/oscar-sandbox.sh" poll-bridge >/dev/null 2>&1 || true
         fi
-        printf 'OSCAR Octelium tunnel enabled: https://%s.%s\n' "$service" "$domain"
-        printf 'Practice Sandbox tunnel ready: https://%s-sandbox.%s\n' "$service" "$domain"
+        printf 'OSCAR WireGuard Zero-Trust tunnel enabled: https://%s.%s\n' "$service" "$domain"
+        printf 'Practice Sandbox tunnel ready:             https://%s-sandbox.%s\n' "$service" "$domain"
         ;;
-    rotate-token)
-        src_token_file=""
+    rotate-key|rotate-token)
+        src_key_file=""
         while (($# > 0)); do
             case "$1" in
-                --token-file) src_token_file=${2:?missing --token-file path}; shift 2 ;;
-                *) fail "Unknown option for remote-access rotate-token: $1" ;;
+                --auth-key-file|--token-file) src_key_file=${2:?missing --auth-key-file path}; shift 2 ;;
+                *) fail "Unknown option for remote-access rotate-key: $1" ;;
             esac
         done
-        [[ -n $src_token_file && -f $src_token_file && ! -L $src_token_file && -s $src_token_file ]] ||
-            fail "--token-file must point to a non-empty regular file."
+        [[ -n $src_key_file && -f $src_key_file && ! -L $src_key_file && -s $src_key_file ]] ||
+            fail "--auth-key-file must point to a non-empty regular file."
         ra_dir=$(resolve_remote_access_dir)
-        config_file="$ra_dir/octelium.env"
+        config_file="$ra_dir/tunnel.env"
         [[ -f $config_file ]] || fail "Remote access is not configured yet. Run remote-access enable first."
-        token_dest=$(read_kv_file "$config_file" OCTELIUM_TOKEN_FILE)
-        [[ -n $token_dest ]] || token_dest="$ra_dir/octelium-token.txt"
+        key_dest=$(read_kv_file "$config_file" TUNNEL_AUTH_KEY_FILE)
+        [[ -n $key_dest ]] || key_dest="$ra_dir/tunnel-auth-key.txt"
+        state_dir=$(read_kv_file "$config_file" TUNNEL_STATE_DIR)
+        [[ -n $state_dir ]] || state_dir="$ra_dir/state"
+
+        rm -rf -- "$state_dir/node" "$state_dir/tailscaled.state"
+        install -d -m 0700 "$state_dir"
+        chown 10002:10002 "$state_dir" 2>/dev/null || chmod 0777 "$state_dir" 2>/dev/null || true
+
         umask 0077
-        tr -d '\r\n ' <"$src_token_file" >"$token_dest.tmp"
-        chown 10002:10002 "$token_dest.tmp" 2>/dev/null || chmod 0644 "$token_dest.tmp"
-        chmod 0400 "$token_dest.tmp" 2>/dev/null || true
-        mv -f "$token_dest.tmp" "$token_dest"
-        if [[ $(read_kv_file "$config_file" OCTELIUM_ENABLED) == true ]]; then
+        tr -d '\r\n ' <"$src_key_file" >"$key_dest.tmp"
+        chown 10002:10002 "$key_dest.tmp" 2>/dev/null || chmod 0644 "$key_dest.tmp"
+        chmod 0400 "$key_dest.tmp" 2>/dev/null || true
+        mv -f "$key_dest.tmp" "$key_dest"
+
+        if [[ $(read_kv_file "$config_file" TUNNEL_ENABLED) == true ]]; then
             run_tunnel_compose up --detach --force-recreate --no-build tunnel
         fi
-        printf 'Rotated Octelium authentication token and restarted tunnel.\n'
+        printf 'Rotated WireGuard enrollment key and re-enrolled tunnel.\n'
         ;;
     disable)
-        purge_token=false
+        purge_state=false
         while (($# > 0)); do
             case "$1" in
-                --purge-token) purge_token=true; shift ;;
+                --purge-state|--purge-token) purge_state=true; shift ;;
                 *) fail "Unknown option for remote-access disable: $1" ;;
             esac
         done
         ra_dir=$(resolve_remote_access_dir)
-        config_file="$ra_dir/octelium.env"
+        config_file="$ra_dir/tunnel.env"
         if [[ -f $config_file ]]; then
             run_tunnel_compose rm --force --stop tunnel >/dev/null 2>&1 || docker rm -f oscar-tunnel-1 >/dev/null 2>&1 || true
-            sed -i.bak 's/^OCTELIUM_ENABLED=.*/OCTELIUM_ENABLED=false/' "$config_file" && rm -f "$config_file.bak"
-            if $purge_token; then
-                rm -f "$ra_dir/octelium-token.txt"
+            sed -i.bak 's/^TUNNEL_ENABLED=.*/TUNNEL_ENABLED=false/' "$config_file" && rm -f "$config_file.bak"
+            if $purge_state; then
+                rm -rf -- "$ra_dir/tunnel-auth-key.txt" "$ra_dir/state"
             fi
         else
             docker rm -f oscar-tunnel-1 >/dev/null 2>&1 || true
@@ -250,22 +266,28 @@ EOF
         if [[ -f $script_dir/oscar-sandbox.sh ]]; then
             bash "$script_dir/oscar-sandbox.sh" poll-bridge >/dev/null 2>&1 || true
         fi
-        printf 'OSCAR Octelium remote-access tunnel disabled.\n'
+        printf 'OSCAR WireGuard remote-access tunnel disabled.\n'
         ;;
     status)
         ra_dir=$(resolve_remote_access_dir)
-        config_file="$ra_dir/octelium.env"
+        config_file="$ra_dir/tunnel.env"
         if [[ ! -f $config_file ]]; then
-            printf 'Remote Access (Octelium): disabled (not configured)\n'
+            printf 'Remote Access (Headscale/WireGuard): disabled (not configured)\n'
             exit 0
         fi
-        enabled=$(read_kv_file "$config_file" OCTELIUM_ENABLED)
-        domain=$(read_kv_file "$config_file" OCTELIUM_DOMAIN)
-        service=$(read_kv_file "$config_file" OCTELIUM_SERVICE)
-        printf 'Remote Access (Octelium): %s\n' "${enabled:-false}"
-        printf 'Public Service URL:       https://%s.%s\n' "$service" "$domain"
-        printf 'Sandbox Service URL:      https://%s-sandbox.%s\n' "$service" "$domain"
-        docker ps --filter "name=^/oscar-tunnel-1$" --format "Tunnel Container:         {{.Names}} ({{.Status}})"
+        enabled=$(read_kv_file "$config_file" TUNNEL_ENABLED)
+        domain=$(read_kv_file "$config_file" TUNNEL_DOMAIN)
+        service=$(read_kv_file "$config_file" TUNNEL_SERVICE)
+        login_url=$(read_kv_file "$config_file" TUNNEL_LOGIN_URL)
+        printf 'Remote Access (Headscale/WireGuard): %s\n' "${enabled:-false}"
+        printf 'Control Plane URL:                   %s\n' "${login_url:-https://vpn.$domain}"
+        printf 'Public Service URL:                  https://%s.%s\n' "$service" "$domain"
+        printf 'Sandbox Service URL:                 https://%s-sandbox.%s\n' "$service" "$domain"
+        docker ps --filter "name=^/oscar-tunnel-1$" --format "Tunnel Container:                    {{.Names}} ({{.Status}})"
+        if docker ps -q --filter "name=^/oscar-tunnel-1$" | grep -q .; then
+            printf 'WireGuard Mesh Status:\n'
+            docker exec oscar-tunnel-1 tailscale --socket=/tmp/tunnel/tailscaled.sock status 2>/dev/null || true
+        fi
         ;;
     logs)
         tail_lines=200
@@ -291,12 +313,12 @@ EOF
             esac
         done
         ra_dir=$(resolve_remote_access_dir)
-        config_file="$ra_dir/octelium.env"
-        if [[ -f $config_file && $(read_kv_file "$config_file" OCTELIUM_ENABLED) == true ]]; then
+        config_file="$ra_dir/tunnel.env"
+        if [[ -f $config_file && $(read_kv_file "$config_file" TUNNEL_ENABLED) == true ]]; then
             if ( ensure_tunnel_image "$rebuild_tunnel" ); then
                 run_tunnel_compose up --detach --force-recreate --no-build tunnel
             else
-                printf 'WARNING: Skipping optional Octelium remote-access tunnel on offline host (core OSCAR HTTPS services remain active).\n' >&2
+                printf 'WARNING: Skipping optional remote-access tunnel rebuild on offline host (core OSCAR HTTPS services remain active).\n' >&2
             fi
         fi
         if [[ -f $script_dir/oscar-sandbox.sh ]]; then
@@ -305,115 +327,12 @@ EOF
         ;;
     stop-if-enabled)
         ra_dir=$(resolve_remote_access_dir)
-        config_file="$ra_dir/octelium.env"
+        config_file="$ra_dir/tunnel.env"
         if [[ ! -f $config_file ]]; then
             exit 0
         fi
         if docker ps -q --filter "name=^/oscar-tunnel-1$" | grep -q .; then
             docker stop oscar-tunnel-1 >/dev/null
-        fi
-        ;;
-    hub-manifest)
-        domain=""
-        service=""
-        workload_user=""
-        display_name=""
-        output_file=""
-        while (($# > 0)); do
-            case "$1" in
-                --domain) domain=${2:?missing --domain}; shift 2 ;;
-                --service) service=${2:?missing --service}; shift 2 ;;
-                --workload-user) workload_user=${2:?missing --workload-user}; shift 2 ;;
-                --display-name) display_name=${2:?missing --display-name}; shift 2 ;;
-                --output) output_file=${2:?missing --output}; shift 2 ;;
-                *) fail "Unknown option for remote-access hub-manifest: $1" ;;
-            esac
-        done
-        [[ -n $domain ]] || fail "--domain is required."
-        [[ -n $service ]] || fail "--service is required."
-        valid_dns_name "$domain" || fail "Invalid domain: $domain"
-        valid_service_slug "$service" || fail "Invalid service name: $service"
-        workload_user=${workload_user:-"oscar-node-${service}"}
-        display_name=${display_name:-"OSCAR Site (${service})"}
-
-        manifest=$(cat <<EOF
-# Apply on your Octelium Cluster Hub with:
-#   octeliumctl apply -
-# Then mint a scoped node connector token with:
-#   octeliumctl create credential --user ${workload_user} --expire-in 90days > ${service}.token
-kind: Policy
-metadata:
-  name: oscar-${service}-operator-policy
-  displayName: ${display_name} Operator Policy
-spec:
-  rules:
-    - name: deny-sensorhub-admin-by-default
-      effect: DENY
-      condition:
-        match: 'ctx.service.metadata.name in ["${service}", "${service}.default"] && ctx.http.path.startsWith("/sensorhub/admin")'
-    - name: allow-oscar-viewer-and-apis
-      effect: ALLOW
-      condition:
-        match: 'ctx.service.metadata.name in ["${service}", "${service}.default", "${service}-sandbox", "${service}-sandbox.default"]'
----
-kind: Group
-metadata:
-  name: oscar-${service}-operators
-  displayName: ${display_name} Operators
-spec:
-  authorization:
-    policies:
-      - oscar-${service}-operator-policy
----
-kind: User
-metadata:
-  name: ${workload_user}
-  displayName: ${display_name} Outbound Connector
-spec:
-  type: WORKLOAD
----
-kind: Service
-metadata:
-  name: ${service}
-  displayName: ${display_name}
-spec:
-  mode: WEB
-  isPublic: true
-  config:
-    tls:
-      insecureSkipVerify: true
-    http:
-      header:
-        authorizationMode: PASS
-        host:
-          preserve: true
-    upstream:
-      user: ${workload_user}
-      url: https://gateway:8443
----
-kind: Service
-metadata:
-  name: ${service}-sandbox
-  displayName: ${display_name} Practice Sandbox
-spec:
-  mode: WEB
-  isPublic: true
-  config:
-    http:
-      header:
-        authorizationMode: PASS
-        host:
-          preserve: true
-    upstream:
-      user: ${workload_user}
-      url: http://127.0.0.1:18444
-EOF
-)
-        if [[ -n $output_file ]]; then
-            printf '%s\n' "$manifest" >"$output_file"
-            printf 'Wrote Octelium Hub manifest to %s\n' "$output_file"
-        else
-            printf '%s\n' "$manifest"
         fi
         ;;
     *)

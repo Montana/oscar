@@ -103,14 +103,14 @@ function Get-RemoteSandboxInfo {
     } else {
         $storageRoot = Join-Path (Split-Path -Parent $ScriptRoot) 'oscar-storage'
     }
-    $octFile = Join-Path $storageRoot 'remote-access\octelium.env'
+    $tunnelFile = Join-Path $storageRoot 'remote-access\tunnel.env'
     $domain = ''
     $url = ''
-    if (Test-Path -LiteralPath $octFile) {
-        $enabled = (Get-EnvFileValue -Key 'OCTELIUM_ENABLED' -DefaultValue 'false' -FilePath $octFile).ToLowerInvariant()
+    if (Test-Path -LiteralPath $tunnelFile) {
+        $enabled = (Get-EnvFileValue -Key 'TUNNEL_ENABLED' -DefaultValue 'false' -FilePath $tunnelFile).ToLowerInvariant()
         if ($enabled -eq 'true') {
-            $domain = Get-EnvFileValue -Key 'OCTELIUM_DOMAIN' -DefaultValue '' -FilePath $octFile
-            $svc = Get-EnvFileValue -Key 'OCTELIUM_SERVICE' -DefaultValue '' -FilePath $octFile
+            $domain = Get-EnvFileValue -Key 'TUNNEL_DOMAIN' -DefaultValue '' -FilePath $tunnelFile
+            $svc = Get-EnvFileValue -Key 'TUNNEL_SERVICE' -DefaultValue '' -FilePath $tunnelFile
             if (-not [string]::IsNullOrWhiteSpace($domain) -and -not [string]::IsNullOrWhiteSpace($svc)) {
                 $url = "https://$svc-sandbox.$domain"
             }
