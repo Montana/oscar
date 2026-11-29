@@ -89,7 +89,7 @@ Open **Users & Access -> Sign-In & SSO Policy** to connect OSCAR to an existing 
 | **OIDC Scopes (`oidcScopes`)** | `openid profile email groups` | Space-delimited scopes requested on login. |
 | **Admin / Operator / Default Role Mapping** | `oscar-admins` / `oscar-operators` / `viewer` | Maps IdP `groups` claims cleanly to OSCAR `Administrator`, `Operator`, or fallback `Viewer` (`oidcDefaultRole`). |
 | **OIDC Custom CA Certificate Path (`oidcTrustedCaCertificatePath`)** | *(blank)* | Optional mounted PEM file or directory of private-CA `.crt`/`.pem` roots for internal PKI IdPs (in addition to certs managed in **Extensions -> Trusted Certificates**). |
-| **External SSO Admin Console URL (`externalIdentityConsoleUrl`)** | `https://auth.hub.example.org/if/admin/` | Adds a 1-click **Open Federated User Console** shortcut at the top of **Users & Roles**. |
+| **Federation Hub / External SSO Console URL (`externalIdentityConsoleUrl`)** | `https://hub.example.org/` | Adds 1-click **Open Federation Hub Console** shortcuts on **Users & Roles** (`#users`) and **System Update** (`#updates`, `#sites`, `#users`) to manage sites, Passkey invites, backups, and breaking-change-safe Hub updates in the browser with zero Hub secrets stored on the OSCAR server. Leave blank for 100% offline/air-gapped deployments. |
 
 ### 4.2 Zero-Click Authentik Forward-Auth Tunnel SSO & Offline Local Coexistence
 
@@ -98,8 +98,10 @@ Sites connected via `oscar.sh remote-access enable` / `oscar.bat remote-access e
 - Verifies `X-Authentik-Username` and `X-Authentik-Groups` (pipe-, comma-, semicolon-, or JSON-delimited) **only** when accompanied by the configured `>= 16`-character `X-Oscar-Tunnel-Secret` header (`trustedTunnelSharedSecret`) injected by Caddy after Authentik forward-auth verification.
 - Maps `oscar-admins` -> `Administrator`, `oscar-operators` -> `Operator`, and optionally auto-provisions unrecognized tunnel identities as read-only `Viewer` (`trustedTunnelAutoProvisionViewer`).
 - **Instant revocation at Caddy:** Disabling or deleting a user (or removing their OSCAR group) in Authentik immediately cuts off remote access across all federated OSCAR sites and Practice Sandboxes on the next request.
-- **Two strict operational safety guarantees:**
-  1. **Local accounts are never overwritten:** Central `oidc` and `tunnel` profiles never overwrite `authSource = "local"` accounts, so local Passkeys and PBKDF2 passwords continue working uninterrupted on the LAN whenever WAN connectivity drops.
+- **Three Supported Deployment Topologies & Offline Passkey Continuity:**
+  1. **100% Local Air-Gapped / Offline:** Deploy OSCAR standalone (`compose.yaml` only, zero Hub or WAN required). Local accounts, offline WebAuthn Passkeys, Bulk QR Onboarding, USB NVMe Backups, and Offline `.zip` System Updates all operate locally.
+  2. **Multi-Node Data Federation (LAN or WAN):** Link OSCAR servers via scoped `oscar_fed_*` Bearer tokens independently of whether a Remote Access Hub is deployed.
+  3. **Optional Zero-Trust Remote Access + Offline Fail-Safe:** Central `oidc` and `tunnel` profiles never overwrite `authSource = "local"` accounts, and `/login` plus local Passkey verification (`WebAuthnCodec.verifyAssertion`) never contact Authentik or the Hub. If the Federation Hub or WAN goes offline, local operators continue signing in immediately at their local LAN URL (`https://oscar.local/login`) using their locally enrolled Passkeys or passwords.
   2. **Tunnel uptime is independent of human passwords:** `oscar-tunnel` maintains its own persistent WireGuard node state (`$STORAGE_ROOT/remote-access/state/`) inside an unprivileged userspace container; resetting a user's OSCAR password never interrupts remote tunnel connectivity, and `oscar upgrade` automatically keeps `oscar-tunnel:${OSCAR_VERSION}` rebuilt and synced.
 - **Zero-Trust Remote Practice Sandbox (`https://<site>-sandbox.<hub>`):** The same single outbound `oscar-tunnel` WireGuard node automatically exposes each site's ephemeral `:8444` Practice Sandbox over standard HTTPS `:443` with shared parent-domain Passkeys and Authentik SSO (see [Training Sandbox Guide](TRAINING_SANDBOX_GUIDE.md)).
 
