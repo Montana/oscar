@@ -1,6 +1,6 @@
 # Ubuntu 24.04 Field Setup, Hotel-Room Staging & Air-Gapped Bare-Metal Guide
 
-This guide walks step-by-step through setting up an Ubuntu 24.04 or 26.04 LTS server for **OSCAR 4.0.0-dev.1** from scratch — **even if you have never used Ubuntu Linux or OSCAR before**.
+This guide walks step-by-step through setting up an Ubuntu 24.04 or 26.04 LTS server for **OSCAR 4.0.0** from scratch — **even if you have never used Ubuntu Linux or OSCAR before**.
 
 It covers all three real-world field deployment scenarios:
 
@@ -28,17 +28,17 @@ Before traveling to a hotel or air-gapped site, prepare a compact **two-drive fi
 | **Rufus** *(Alternative single-ISO USB flasher for Windows)* | [https://rufus.ie/](https://rufus.ie/) | Download `rufus-<version>p.exe` (Portable). Writes one `.iso` to one USB stick; put the OSCAR `.zip` on a second USB stick. |
 | **balenaEtcher** *(Alternative USB flasher for macOS / Windows)* | [https://etcher.balena.io/](https://etcher.balena.io/) | Simple 3-click `.iso` USB writer (use a second USB stick for the OSCAR `.zip`). |
 
-### 1.2 Which OSCAR 4.0.0-dev.1 Release File Should You Put on the USB Stick?
+### 1.2 Which OSCAR 4.0.0 Release File Should You Put on the USB Stick?
 
 Download from **[GitHub Releases — `ORNL/oscar` `v4.0.0`](https://github.com/ORNL/oscar/releases/tag/v4.0.0)**:
 
 | OSCAR Release Asset | Size | When to Use |
 | --- | --- | --- |
 | **`oscar-4.0.0-autoinstall-usb-creator.zip`** *(Standalone USB Builder — GUI + TUI + CLI)* | `~53 KB` | **Builds a zero-touch Ubuntu 24.04 + OSCAR Autoinstall USB directly on Windows 11 (`create-autoinstall-usb.bat` GUI/TUI/CLI) or Ubuntu (`create-autoinstall-usb.sh` GUI/TUI/CLI)** using `ubuntu-24.04.x-live-server-amd64.iso` and `oscar-4.0.0-ubuntu-x86_64-offline-full.zip` without unpacking the offline bundle first—including optional PBKDF2-hashed initial OSCAR web `admin` password, `lanes.csv` / `config.json` lane pre-configuration, and unattended first-boot OSCAR initialization. |
-| **`oscar-4.0.0-ubuntu-x86_64-offline-full.zip`** *(Best all-around field choice)* | `~1.1 GB` | **Works BOTH completely offline on-site AND in a hotel room.** Includes OSCAR 4.0.0-dev.1, pre-built `oscar`, `oscar-postgis`, and `nginx` Docker images (`offline-images.tar`), *plus* official Ubuntu 24.04 `.deb` installers for Docker Engine, Compose v2, `chrony`, `ethtool`, `nmap`, and `arp-scan`. **Zero hotel Wi-Fi downloads needed!** |
-| **`oscar-4.0.0-dev.1.zip`** *(Connected release)* | `~476 MiB` | Smaller native-pruned download when you know you will run `prepare-host` and `init` over fast internet (for example, in the office or hotel room). |
+| **`oscar-4.0.0-ubuntu-x86_64-offline-full.zip`** *(Best all-around field choice)* | `~1.1 GB` | **Works BOTH completely offline on-site AND in a hotel room.** Includes OSCAR 4.0.0, pre-built `oscar`, `oscar-postgis`, and `nginx` Docker images (`offline-images.tar`), *plus* official Ubuntu 24.04 `.deb` installers for Docker Engine, Compose v2, `chrony`, `ethtool`, `nmap`, and `arp-scan`. **Zero hotel Wi-Fi downloads needed!** |
+| **`oscar-4.0.0.zip`** *(Connected release)* | `~476 MiB` | Smaller native-pruned download when you know you will run `prepare-host` and `init` over fast internet (for example, in the office or hotel room). |
 
-Also download **`OSCAR-4.0.0-dev.1-Administrator-Operator-Manual-en.pdf`** and **`OSCAR-4.0.0-dev.1-SHA256SUMS.txt`** onto the USB stick so you have offline manuals and checksum verification on-site.
+Also download **`OSCAR-4.0.0-Administrator-Operator-Manual-en.pdf`** and **`OSCAR-4.0.0-SHA256SUMS.txt`** onto the USB stick so you have offline manuals and checksum verification on-site.
 
 > **Captioned Video Walkthrough (`#31`, `67s`):** Watch **[Build an Air-Gapped Ubuntu 24.04 Autoinstall USB Drive (GUI, TUI & CLI)](VIDEO_GUIDES.md#31-bare-metal-autoinstall-usb-creator)** ([MP4](https://github.com/ORNL/oscar-video-guides/blob/main/videos/31-bare-metal-autoinstall-usb-creator.mp4) · [WebVTT](https://github.com/ORNL/oscar-video-guides/blob/main/captions/31-bare-metal-autoinstall-usb-creator.vtt)).
 
@@ -138,12 +138,12 @@ sudo chown "$USER:$USER" /srv/oscar
 cd /srv/oscar
 ```
 
-Copy `oscar-4.0.0-ubuntu-x86_64-offline-full.zip` (or `oscar-4.0.0-dev.1.zip` if downloading over hotel Wi-Fi) into `/srv/oscar` and extract it:
+Copy `oscar-4.0.0-ubuntu-x86_64-offline-full.zip` (or `oscar-4.0.0.zip` if downloading over hotel Wi-Fi) into `/srv/oscar` and extract it:
 
 ```bash
 unzip oscar-4.0.0-ubuntu-x86_64-offline-full.zip
 cd oscar-4.0.0-ubuntu-x86_64-offline-full
-# (Or if using the connected zip: unzip oscar-4.0.0-dev.1.zip && cd oscar-4.0.0)
+# (Or if using the connected zip: unzip oscar-4.0.0.zip && cd oscar-4.0.0)
 ```
 
 ### Step A2 — Run `prepare-host` (Installs Docker, Expands Disk, Disables Sleep & 2 AM Reboots)
@@ -153,7 +153,7 @@ sudo bash oscar.sh prepare-host --expand-lvm --configure-ufw
 ```
 
 What this single command configures automatically:
-- Installs official **Docker Engine + Docker Compose v2** (`docker-ce`, using bundled `.deb`s automatically if you extracted `offline-full`, or official APT over hotel internet if you extracted `oscar-4.0.0-dev.1.zip`).
+- Installs official **Docker Engine + Docker Compose v2** (`docker-ce`, using bundled `.deb`s automatically if you extracted `offline-full`, or official APT over hotel internet if you extracted `oscar-4.0.0.zip`).
 - Expands Ubuntu's `100 GiB` LVM root volume (`--expand-lvm`) so 100% of your NVMe SSD is available.
 - Configures `/etc/docker/daemon.json` log rotation (`50m` × `5`), masks `sleep`/`suspend`/`hibernate`/lid-close, disables `unattended-upgrades` automatic reboots, tunes RTSP/PostgreSQL kernel socket buffers (`/etc/sysctl.d/90-oscar.conf`), bounds boot network wait to `10s` so offline sites never stall at boot, configures `chrony` offline clock stability, and opens `22/tcp`, `80/tcp`, and `443/tcp` in `ufw`.
 - Companion `sudo bash oscar.sh host-check` verifies LVM capacity, Docker health, `gateway-tls-cert` expiration (`<= 30 d` WARN, `<= 7 d` / expired FAIL), `postgres-xid-headroom` (`age(datfrozenxid)`), and network address stability, while `compose.yaml` pairs `shm_size: 256m` on `oscar-postgres-1` with G1GC concurrent periodic idle-heap uncommit (`-XX:G1PeriodicGCInterval=300000`) for sustained multi-year headroom.

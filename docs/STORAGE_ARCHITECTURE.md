@@ -1,6 +1,6 @@
-# OSCAR 4.0.0-dev.1 storage architecture
+# OSCAR 4.0.0 storage architecture
 
-OSCAR 4.0.0-dev.1 separates live operational data, durable RPM source records, retained media, and
+OSCAR 4.0.0 separates live operational data, durable RPM source records, retained media, and
 long-term observation history. PostgreSQL 19.0 + PostGIS 3.7.0 (native versioned
 `PGDATA=/var/lib/postgresql/19/docker` inside `oscar_postgres_data:/var/lib/postgresql`, zero
 anonymous Docker volumes) remains the authoritative hot store and metadata catalog; immutable Apache
@@ -153,7 +153,7 @@ SSD/NVMe-tuned asynchronous worker I/O and LZ4 WAL compression (`shm_size: 256m`
 `wal_compression=lz4`). A persisted observation becomes durable staging only after that database
 commit succeeds; the primary profile is not a direct-to-Parquet acknowledgement path.
 
-`PARQUET_PRIMARY` is the sole supported tiered storage mode in OSCAR 4.0.0-dev.1:
+`PARQUET_PRIMARY` is the sole supported tiered storage mode in OSCAR 4.0.0:
 `StorageMode.HOT_RETENTION` is `@Deprecated` and fails closed at startup in
 `TieredArchiveConfig.validate()` and `archiveCutoff()`. When `archive.enabled=true`, persisted
 detector rows route into short-lived LOGGED children keeping only lean routing, export
@@ -311,7 +311,7 @@ Measured 50-lane live production traffic on Ubuntu Server 24.04/26.04 LTS (`~165
 | **High-rate telemetry, status & mobile (`RAW_TELEMETRY`)** | 16 streams: `gammaCounts`, `gammaThreshold`, `neutronCounts`, `connectionStatus`, `occupancyStatus`, `emlScanContextual`, `emlContextual`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`, `status`, `location`, `KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport` | **`~98.1%` of persisted rows** (`~7.9M` rows/day, `~165k` rows per 30-min window on 50 lanes; `dailyFile` adds `0` rows via `liveOnlyOutputNames`) | Narrow 15-second to 5-minute lane-inspection windows (`1–2` files opened) | **Write-once Parquet V2** (`archive_version = 2`, 11 base columns, `ROW_GROUP_SIZE = 65536`, `effectiveTelemetryExportUncompressedBytes = 128 MiB` at `256 MiB` DuckDB limit, `ocr_bloom = NULL`). **Exactly `1` file per 30m window (`48` files/day), `1.0x` write amplification, NEVER rewritten.** |
 | **Searchable events & summaries (`RAW_EVENTS` -> `DAILY_EVENTS` -> `MONTHLY_EVENTS`)** | 9 streams: `occupancy`, `alarm`, `adjudication`, `report`, `vehicleOcr`, `emlAnalysis`, `tamper`, `siteStatistics`, `nationalSummary` | **`~1.9%` of persisted rows** (`156.9k` rows/day, **`7.0 MiB/day` raw -> `~1.5–2.0 GiB/yr` compacted**)<br>*(6-lane: `17.3k` rows/day, `1.0 MiB/day` raw -> `~0.25–0.36 GiB/yr` compacted)* | Multi-week/multi-year Event Log, Dashboard, OCR container search, and adjudication queries | **Parquet V2 + Bloom + Event-Only LSM Compaction** (`archive_version = 2`, 20 columns = 11 base + 9 pre-extracted projected scalar columns `ocr_norm`, `occ_obs_id`, `event_id`, `adj_code`, `adj_count`, `gamma_alarm`, `neutron_alarm`, `max_gamma`, `max_neutron`, Split-Block Bloom filters at `0.01` FPR, 26 `oscar_archive_schema` summary counters, selective 256-byte `ocr_bloom` + `[ocr_min_norm, ocr_max_norm]` on `vehicleOcr`). |
 
-Re-compacting `1 Hz` telemetry creates `2.0x` write amplification (`~806 GiB` of unnecessary NVMe rewrites over 10 years on 50 lanes), heavy background CPU/disk/WSL 2 `9p` I/O contention, and zero query-latency gain for 15-second event charts. Splitting at export time leaves telemetry permanent at `1.0x` write amplification while `ArchiveCompactionManager` compacts ONLY the compact `~1.27%` event tier:
+Re-compacting `1 Hz` telemetry creates `2.0x` write amplification (`~560–680 GiB` of unnecessary NVMe rewrites over 10 years on 50 lanes), heavy background CPU/disk/WSL 2 `9p` I/O contention, and zero query-latency gain for 15-second event charts. Splitting at export time (and keeping `"dailyFile"` in `liveOnlyOutputNames`, eliminating `-35.4%` of telemetry rows and `~250 GiB` of 10-year Parquet writes) leaves telemetry permanent at `1.0x` write amplification while `ArchiveCompactionManager` compacts ONLY the compact `~1.9%` event tier:
 
 1. **Tier-1 Live 30-Minute Split Export (`RAW_EVENTS` + `RAW_TELEMETRY`, `archive_version = 2`):**
    Keeps live PostgreSQL `osg_*` staging bounded under the `< 60` minute SLO while immediately
@@ -351,14 +351,14 @@ Re-compacting `1 Hz` telemetry creates `2.0x` write amplification (`~806 GiB` of
 
 #### Projected 50-Lane Steady-State Footprint (1-Year, 5-Year & 10-Year Horizon)
 
-| Metric | Legacy Unsplit (`RAW_GATED` 30m) | Option A Split-at-Export + Event-Only Compaction (Measured & Projected) |
+| Metric | Legacy Unsplit (`RAW_GATED` 30m) | `4.0.0 (Beignet)` Split-at-Export + Live-Only `dailyFile` + Zero-Spill (Measured & Projected) |
 | :--- | :--- | :--- |
-| Telemetry write amplification | `1.0x` (or `2.0x` if re-compacted daily) | **`1.0x` (written once, never rewritten — saves `~806 GiB` NVMe rewrites over 10 yrs)** |
+| Telemetry write amplification & PG temp spills | `1.0x` (or `2.0x` if re-compacted); `~128 MiB/30m` PG spill (`~22.4 TB` / 10 yrs) | **`1.0x` (written once, never rewritten — saves `~560–680 GiB` rewrites) + `0.00 MiB` PG temp spill (saves `~22.4 TB` NVMe spill writes over 10 yrs)** |
 | Event files per year (50 lanes) | `17,520` mixed files/year | **`~12` `MONTHLY_EVENTS` + `~30` `DAILY_EVENTS` + `<= 48` `RAW_EVENTS`** |
 | Event files over 5 / 10 years (50 lanes) | `87,600` / `175,200` mixed files | **`~60` (`~8–10 GiB`) / `~120` `MONTHLY_EVENTS` (`~15–20 GiB` ZSTD total, all Bloom-indexed; `<= 198` event catalog rows via `EVENT_QUERY_PROFILES`)** |
-| Telemetry files per day / 10-yr size (50 lanes) | `66–141` size-capped fragments/day | **`48` right-sized `4.71 MiB` `RAW_TELEMETRY` files/day (`80.6 GiB/yr` measured -> `~806 GiB` over 10 yrs; `~88 GiB` over 10 yrs on 6 lanes)** |
-| `oscar_archive_schema` annual / 10-yr growth | High churn + dead-tuple bloat | Zero telemetry churn (`20,789` rows/day on 50 lanes = `~3.8 GiB/yr`, **`~38 GiB` over 10 yrs**; `2,371` rows/day on 6 lanes = `~0.42 GiB/yr`, **`~4.2 GiB` over 10 yrs**; `ocr_bloom = NULL` on telemetry, bloat-gated nightly reindex `>= 256 MiB`, chunked `ANY(?::uuid[])` at `<= 2,048`) |
-| Certified 50-lane latencies (`277.5M` archived rows, `2.00M` occupancies) | `40–150 ms` latest/cold; `329 s` `StatisticsOutput` | **`7.2–9.9 ms` `latestArchivedMs`, `105–145 ms` `unboundedWindowNonArchivedMs`, `103–161 ms` `fiftyLaneBurstMs`, `17 s` `StatisticsOutput` (31-day 50-lane pass), `97 ms` Dashboard Next-Page, `580 ms` `off=1.5M` deep probe** |
+| Telemetry files per day / 10-yr size (50 lanes) | `66–141` size-capped fragments/day | **`48` right-sized `3.25 MiB` `RAW_TELEMETRY` files/day (`156 MiB/day`, `~56 GiB/yr` measured -> `~560–680 GiB` over 10 yrs; `~54–66 GiB` over 10 yrs on 5 lanes, `-35.4%` rows via live-only `dailyFile`)** |
+| `oscar_archive_schema` annual / 10-yr growth | High churn + dead-tuple bloat | Zero telemetry churn (`~20.0k` rows/day on 50 lanes = `~3.6 GiB/yr`, **`~36 GiB` over 10 yrs**; `~2.3k` rows/day on 6 lanes = `~0.40 GiB/yr`, **`~3.3–4.0 GiB` over 10 yrs**; `ocr_bloom = NULL` on telemetry, bloat-gated nightly reindex `>= 256 MiB`, chunked `ANY(?::uuid[])` at `<= 2,048`) |
+| Certified 50-lane latencies (`236.1M`-row staging / live 50L) | `40–150 ms` latest/cold; `329 s` `StatisticsOutput`; `580 ms` `off=1.5M` | **`12.2–28.1 ms` ConSys p50 (`15.5–31.7 ms` p95), `39.91×` Nginx gzip, `11.0 ms` live `dailyfile-slice`, `265–332 ms` O(1) across `1.747M` alarms (`off=405..1.5M`), `26 ms` scoped `off=300`, `17 s` 31-day `StatisticsOutput`** |
 
 #### Developer Anti-Regression Rules for Summary Pushdown & Cold Queries
 
@@ -589,7 +589,7 @@ policy to hot, cold, exported, and backup copies.
 
 ## 4.0.0 clean-start baseline & forward compatibility boundary
 
-OSCAR 4.0.0-dev.1 establishes the permanent clean-start storage profile:
+OSCAR 4.0.0 establishes the permanent clean-start storage profile:
 
 - `OscarTieredObsSystemDatabaseConfig` with exclusive `PARQUET_PRIMARY` (`StorageMode.HOT_RETENTION`
   is `@Deprecated` and fails closed at startup), sequential IDs, batched commit-durable PostgreSQL
