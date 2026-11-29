@@ -15,8 +15,8 @@ Every module starts immediately at `00:00` with the workflow action, runs under 
 | Accessibility | Embedded MP4 `mov_text` soft captions + standalone `.vtt` and `.srt` files + 3-to-4-step Markdown blocks |
 
 > **Interactive HTML5 Player & In-App Contextual Video Assistance:**
-> - **Source checkouts:** With submodules initialized, open `docs/video-guides/index.html` in any browser to watch all 33 modules with synchronized closed captions enabled by default.
-> - **Running OSCAR 4.0.0 deployments (offline-ready):** All 33 MP4 recordings and 4-language (`en`, `es`, `fr`, `el`) WebVTT/SRT captions (`264` subtitle tracks) are bundled directly in the OSCAR web root (`osh-node-oscar/web/video-guides/`) and served over TLS with HTTP byte-range streaming, automatic locale subtitle track selection, and zero idle network load:
+> - **Source checkouts:** With submodules initialized, open `docs/video-guides/index.html` in any browser to watch all 34 modules with synchronized closed captions enabled by default.
+> - **Running OSCAR 4.0.0 deployments (offline-ready):** All 34 MP4 recordings and 4-language (`en`, `es`, `fr`, `el`) WebVTT/SRT captions (`272` subtitle tracks) are bundled directly in the OSCAR web root (`osh-node-oscar/web/video-guides/`) and served over TLS with HTTP byte-range streaming, automatic locale subtitle track selection, and zero idle network load:
 >   - **OSCAR Viewer (`Guided Walkthrough` & `?` Help Dialog):** Click `Guided Walkthrough` or `?` on any console page to watch route-matched workflow videos inline with closed captions, trigger per-card/per-glossary video walkthroughs, or open the full local catalog at `/video-guides/index.html`.
 >   - **SensorHub Admin (`/sensorhub/admin`):** Open any supported module's **README** tab (`OSCAR Service`, `Lane Sensor System`, `Rapiscan RPM`, `FFmpeg Video`, or `Durable Daily File Journal`) and expand the collapsed `Video guide (#XX)` disclosures on demand.
 
@@ -57,6 +57,7 @@ Every module starts immediately at `00:00` with the workflow action, runs under 
 | 31 | [Build an Air-Gapped Ubuntu 24.04 / 26.04 LTS Autoinstall USB Drive (GUI, TUI & CLI)](#31-bare-metal-autoinstall-usb-creator) ([MP4](https://github.com/ORNL/oscar-video-guides/blob/main/videos/31-bare-metal-autoinstall-usb-creator.mp4)) | Track D | 67s | 1764.6 KiB | [VTT](https://github.com/ORNL/oscar-video-guides/blob/main/captions/31-bare-metal-autoinstall-usb-creator.vtt) · [SRT](https://github.com/ORNL/oscar-video-guides/blob/main/captions/31-bare-metal-autoinstall-usb-creator.srt) |
 | 32 | [Build, Customize & Share Custom Widget Dashboards](#32-custom-widget-dashboards) ([MP4](https://github.com/ORNL/oscar-video-guides/blob/main/videos/32-custom-widget-dashboards.mp4)) | Track C | 38.5s | 4743.3 KiB | [VTT](https://github.com/ORNL/oscar-video-guides/blob/main/captions/32-custom-widget-dashboards.vtt) · [SRT](https://github.com/ORNL/oscar-video-guides/blob/main/captions/32-custom-widget-dashboards.srt) |
 | 33 | [Configure & Monitor Mobile Radiation Detectors (RS-350 & Kromek D5)](#33-mobile-radiation-detectors) ([MP4](https://github.com/ORNL/oscar-video-guides/blob/main/videos/33-mobile-radiation-detectors.mp4)) | Track C | 48s | 2331.7 KiB | [VTT](https://github.com/ORNL/oscar-video-guides/blob/main/captions/33-mobile-radiation-detectors.vtt) · [SRT](https://github.com/ORNL/oscar-video-guides/blob/main/captions/33-mobile-radiation-detectors.srt) |
+| 34 | [Launch the Training Sandbox & Start Your First Guided Academy Lab](#34-start-training-sandbox-and-academy) ([MP4](https://github.com/ORNL/oscar-video-guides/blob/main/videos/34-start-training-sandbox-and-academy.mp4)) | Track C | 46s | 3991.9 KiB | [VTT](https://github.com/ORNL/oscar-video-guides/blob/main/captions/34-start-training-sandbox-and-academy.vtt) · [SRT](https://github.com/ORNL/oscar-video-guides/blob/main/captions/34-start-training-sandbox-and-academy.srt) |
 
 ## Track A — CLI Deployment, Upgrades & Storage Lifecycle
 
@@ -379,6 +380,18 @@ Provision a Mobile Detector System (RS-350 Backpack or Kromek D5) in SensorHub A
 1. In **SensorHub Admin** (`/sensorhub/admin`), add a **Mobile Detector System** (`PatrolRS350`), select **RS-350 Backpack** (or **Kromek D5**), enter the detector TCP host and port, and click **Apply Changes** + **Start**.
 2. Open **Map** (`/map`) to track the live roving walker marker, GPS breadcrumb trail, and spectroscopic alarm popups alongside fixed portal lanes.
 3. Click the mobile unit marker to open **Lane View** (`/lane-view`) and inspect the **LIVE** telemetry card, GPS coordinates, real-time gamma/neutron count waveforms, and full-channel energy spectrum.
+
+<a id="34-start-training-sandbox-and-academy"></a>
+### 34. Launch the Training Sandbox & Start Your First Guided Academy Lab
+
+First-time operator quick start: open Help (?) on OSCAR, launch the isolated Hands-On Training Sandbox (:8444 or remote tunnel subdomain) with zero impact on live data, open the Training Coach dock, review the 3 role tracks (22 labs) and Role Permissions, and practice in Lab 1.2 (Health & Faults) with 1-click injectors, Watch Out tips, and Plain-Language Key Terms.
+
+- **Video:** [Watch `34-start-training-sandbox-and-academy.mp4` (46s, 3991.9 KiB)](https://github.com/ORNL/oscar-video-guides/blob/main/videos/34-start-training-sandbox-and-academy.mp4) · [WebVTT Captions](https://github.com/ORNL/oscar-video-guides/blob/main/captions/34-start-training-sandbox-and-academy.vtt) · [SRT Captions](https://github.com/ORNL/oscar-video-guides/blob/main/captions/34-start-training-sandbox-and-academy.srt)
+
+1. Sign in to OSCAR and click **Help (`?`)** in the top navigation bar, then select **Manual & Video Guides** to find the **Hands-On Training Sandbox (`:8444`)** card.
+2. Click **Launch Sandbox (`:8444`)** (automatically exposed at `https://<site>-sandbox.<hub>` over remote tunnels; auto-shuts down after 120 minutes with optional 1-click **Extend +2h** up to 8 hours max and zero production writes), then click **Open Training Sandbox**.
+3. Inside the sandbox (amber **TRAINING SANDBOX** banner), click **Training Coach** in the top bar and review the 3 role tracks (22 labs across Operator/Viewer, Shift Supervisor, and Administrator) plus **Role Permissions**.
+4. Select **Lab 1.2 (Health & Faults)** to jump to Status of Health with 1-click practice fault injectors, expand **Plain-Language Key Terms** and **Watch Out** tips, and practice safely without touching operational records.
 
 ## Track D — End-to-End Regression & Multi-OS Capacity Scaling
 

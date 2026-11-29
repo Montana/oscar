@@ -13,6 +13,7 @@ param(
     [string]$Action = 'help',
     [int]$Port = 8444,
     [int]$TtlMinutes = 120,
+    [int]$Minutes = 120,
     [string]$Track = 'operator',
     [string]$AdminPassword = '',
     [switch]$AllowLowMemory,
@@ -35,6 +36,7 @@ for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
     switch ($ExtraArgs[$i].ToLowerInvariant()) {
         '--port' { if ($i + 1 -lt $ExtraArgs.Count) { $Port = [int]$ExtraArgs[++$i] } }
         '--ttl-minutes' { if ($i + 1 -lt $ExtraArgs.Count) { $TtlMinutes = [int]$ExtraArgs[++$i] } }
+        '--minutes' { if ($i + 1 -lt $ExtraArgs.Count) { $Minutes = [int]$ExtraArgs[++$i] } }
         '--track' { if ($i + 1 -lt $ExtraArgs.Count) { $Track = [string]$ExtraArgs[++$i] } }
         '--admin-password' { if ($i + 1 -lt $ExtraArgs.Count) { $AdminPassword = [string]$ExtraArgs[++$i] } }
         '--allow-low-memory' { $AllowLowMemory = [switch]::Present }
@@ -140,15 +142,25 @@ function New-RandomHex {
 }
 
 function Invoke-SandboxControlSh {
-    param([string]$ShCmd, [string]$StdinText = '')
-    $envFile = Join-Path $ScriptRoot '.env'
-    $composeFile = Join-Path $ScriptRoot 'compose.yaml'
+    param([string]$ShCmd, [string]$StdinText = '', [switch]$TargetSandbox)
     $oscarCid = ''
-    if (Test-Path -LiteralPath $envFile) {
-        $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        try {
-            $oscarCid = ([string](& docker compose --project-name oscar --project-directory $ScriptRoot --env-file $envFile --file $composeFile ps --quiet oscar 2>$null)).Trim()
-        } catch {} finally { $ErrorActionPreference = $prev }
+    if ($TargetSandbox) {
+        $cidRes = Invoke-DockerSafe @('ps', '--filter', "label=com.docker.compose.project=$SandboxProject", '--filter', 'label=com.docker.compose.service=oscar', '--format', '{{.ID}}')
+        if ($cidRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($cidRes.Output)) {
+            $oscarCid = ($cidRes.Output -split '\r?\n' | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 1).Trim()
+        }
+        if ([string]::IsNullOrWhiteSpace($oscarCid)) {
+            return ''
+        }
+    } else {
+        $envFile = Join-Path $ScriptRoot '.env'
+        $composeFile = Join-Path $ScriptRoot 'compose.yaml'
+        if (Test-Path -LiteralPath $envFile) {
+            $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            try {
+                $oscarCid = ([string](& docker compose --project-name oscar --project-directory $ScriptRoot --env-file $envFile --file $composeFile ps --quiet oscar 2>$null)).Trim()
+            } catch {} finally { $ErrorActionPreference = $prev }
+        }
     }
     $tmpIn = $null
     try {
@@ -192,10 +204,14 @@ function Write-BridgeStatusJson {
         $p = 8444
         $t = 120
         $exp = ''
+        $expEpoch = $null
         if (Test-Path -LiteralPath $metaFile) {
             $p = [int](Get-EnvFileValue -Key 'HTTPS_PORT' -DefaultValue '8444' -FilePath $metaFile)
             $t = [int](Get-EnvFileValue -Key 'TTL_MINUTES' -DefaultValue '120' -FilePath $metaFile)
             $exp = Get-EnvFileValue -Key 'EXPIRES_AT' -DefaultValue '' -FilePath $metaFile
+        }
+        if ($running) {
+            $expEpoch = Get-SandboxExpiryEpoch
         }
         $ra = Get-RemoteSandboxInfo
         $statusObj = [ordered]@{
@@ -214,11 +230,18 @@ function Write-BridgeStatusJson {
         if (-not [string]::IsNullOrWhiteSpace($exp)) {
             $statusObj['expiresAt'] = $exp
         }
+        if ($null -ne $expEpoch -and $expEpoch -gt 0) {
+            $statusObj['expiresEpochSeconds'] = [int64]$expEpoch
+        }
         if ($null -ne $ActiveJob) {
             $statusObj['activeJob'] = $ActiveJob
         }
         $json = $statusObj | ConvertTo-Json -Depth 5
-        Invoke-SandboxControlSh 'mkdir -p /var/lib/oscar/.moduledata/sandbox-control && chmod 0700 /var/lib/oscar/.moduledata/sandbox-control && cat >/var/lib/oscar/.moduledata/sandbox-control/.status.tmp && mv -f /var/lib/oscar/.moduledata/sandbox-control/.status.tmp /var/lib/oscar/.moduledata/sandbox-control/status.json' $json | Out-Null
+        $writeSh = 'mkdir -p /var/lib/oscar/.moduledata/sandbox-control && chmod 0700 /var/lib/oscar/.moduledata/sandbox-control && cat >/var/lib/oscar/.moduledata/sandbox-control/.status.tmp && mv -f /var/lib/oscar/.moduledata/sandbox-control/.status.tmp /var/lib/oscar/.moduledata/sandbox-control/status.json'
+        Invoke-SandboxControlSh $writeSh $json | Out-Null
+        if ($running) {
+            Invoke-SandboxControlSh $writeSh $json -TargetSandbox | Out-Null
+        }
     } catch {}
 }
 
@@ -233,6 +256,13 @@ function Get-SandboxNowEpoch {
 function Get-SandboxExpiryEpoch {
     $metaFile = Join-Path $RuntimeDir 'sandbox.meta'
     if (Test-Path -LiteralPath $metaFile) {
+        $expEpochRaw = Get-EnvFileValue -Key 'EXPIRES_EPOCH' -DefaultValue '' -FilePath $metaFile
+        if ($expEpochRaw -match '^\d+$') {
+            $epVal = [int64]$expEpochRaw
+            if ($epVal -gt 0) {
+                return $epVal
+            }
+        }
         $startedRaw = Get-EnvFileValue -Key 'STARTED_EPOCH' -DefaultValue '' -FilePath $metaFile
         $ttlRaw = Get-EnvFileValue -Key 'TTL_MINUTES' -DefaultValue '' -FilePath $metaFile
         if ($startedRaw -match '^\d+$' -and $ttlRaw -match '^\d+$') {
@@ -288,7 +318,16 @@ function Invoke-EnforceSandboxExpiry {
 
 function Invoke-BridgeTick {
     param([switch]$StatusOnly)
-    $reqRaw = Invoke-SandboxControlSh 'if [ -f /var/lib/oscar/.moduledata/sandbox-control/request.json ]; then mv -f /var/lib/oscar/.moduledata/sandbox-control/request.json /var/lib/oscar/.moduledata/sandbox-control/.processing.json && touch /var/lib/oscar/.moduledata/sandbox-control/.active-job.lock && cat /var/lib/oscar/.moduledata/sandbox-control/.processing.json && rm -f /var/lib/oscar/.moduledata/sandbox-control/.processing.json; fi'
+    $popReqSh = 'if [ -f /var/lib/oscar/.moduledata/sandbox-control/request.json ]; then mv -f /var/lib/oscar/.moduledata/sandbox-control/request.json /var/lib/oscar/.moduledata/sandbox-control/.processing.json && touch /var/lib/oscar/.moduledata/sandbox-control/.active-job.lock && cat /var/lib/oscar/.moduledata/sandbox-control/.processing.json && rm -f /var/lib/oscar/.moduledata/sandbox-control/.processing.json; fi'
+    $reqSource = 'prod'
+    $reqRaw = Invoke-SandboxControlSh $popReqSh
+    if ([string]::IsNullOrWhiteSpace($reqRaw) -and (Test-SandboxRunning)) {
+        $sbReqRaw = Invoke-SandboxControlSh $popReqSh -TargetSandbox
+        if (-not [string]::IsNullOrWhiteSpace($sbReqRaw)) {
+            $reqRaw = $sbReqRaw
+            $reqSource = 'sandbox'
+        }
+    }
     if ([string]::IsNullOrWhiteSpace($reqRaw)) {
         if ($StatusOnly) {
             $locked = Invoke-SandboxControlSh 'if [ -f /var/lib/oscar/.moduledata/sandbox-control/.active-job.lock ]; then age=$(( $(date +%s) - $(stat -c %Y /var/lib/oscar/.moduledata/sandbox-control/.active-job.lock 2>/dev/null || echo 0) )); if [ "$age" -ge 0 ] && [ "$age" -lt 180 ]; then printf LOCKED; else rm -f /var/lib/oscar/.moduledata/sandbox-control/.active-job.lock; fi; fi'
@@ -305,7 +344,17 @@ function Invoke-BridgeTick {
     $reqId = [string]$req.requestId
     $reqPort = if ($null -ne $req.PSObject.Properties['httpsPort'] -and $req.httpsPort) { [int]$req.httpsPort } else { 8444 }
     $reqTtl = if ($null -ne $req.PSObject.Properties['ttlMinutes'] -and $req.ttlMinutes) { [int]$req.ttlMinutes } else { 120 }
+    $reqExtendMin = if ($null -ne $req.PSObject.Properties['extendMinutes'] -and $req.extendMinutes) { [int]$req.extendMinutes } else { 120 }
     $startedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+
+    if ($reqSource -eq 'sandbox' -and $act -ne 'extend' -and $act -ne 'refresh-status') {
+        Invoke-SandboxControlSh 'rm -f /var/lib/oscar/.moduledata/sandbox-control/.active-job.lock' -TargetSandbox | Out-Null
+        Write-BridgeStatusJson ([ordered]@{
+            requestId = $reqId; action = $act; state = 'FAILED'; startedAt = $startedAt
+            message = "Action '$act' is not permitted from inside the Training Sandbox."
+        })
+        return
+    }
 
     Write-BridgeStatusJson ([ordered]@{
         requestId = $reqId
@@ -335,6 +384,14 @@ function Invoke-BridgeTick {
                 $msg = if ($rc -eq 0) { "Training Sandbox ready on port $reqPort." } else { 'Sandbox start failed; check free RAM or run .\oscar.bat sandbox start.' }
                 Write-BridgeStatusJson ([ordered]@{ requestId = $reqId; action = 'start'; state = $st; startedAt = $startedAt; message = $msg })
             }
+            'extend' {
+                try {
+                    $extMsg = Extend-SandboxStack -AddMinutes $reqExtendMin
+                    Write-BridgeStatusJson ([ordered]@{ requestId = $reqId; action = 'extend'; state = 'COMPLETED'; startedAt = $startedAt; message = $extMsg })
+                } catch {
+                    Write-BridgeStatusJson ([ordered]@{ requestId = $reqId; action = 'extend'; state = 'FAILED'; startedAt = $startedAt; message = "Could not extend Training Sandbox: $($_.Exception.Message)" })
+                }
+            }
             'reset' {
                 $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
                 try {
@@ -355,6 +412,9 @@ function Invoke-BridgeTick {
         }
     } finally {
         Invoke-SandboxControlSh 'rm -f /var/lib/oscar/.moduledata/sandbox-control/.active-job.lock' | Out-Null
+        if ($reqSource -eq 'sandbox') {
+            Invoke-SandboxControlSh 'rm -f /var/lib/oscar/.moduledata/sandbox-control/.active-job.lock' -TargetSandbox | Out-Null
+        }
     }
 }
 
@@ -532,7 +592,8 @@ function Start-SandboxStack {
 
     $utcNow = [DateTime]::UtcNow
     $epochOrigin = New-Object DateTime(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
-    $nowEpoch = [int][Math]::Floor(($utcNow - $epochOrigin).TotalSeconds)
+    $nowEpoch = [int64][Math]::Floor(($utcNow - $epochOrigin).TotalSeconds)
+    $expEpoch = $nowEpoch + ([int64]$TtlMinutes * 60)
     $expUtc = $utcNow.AddMinutes($TtlMinutes).ToString('yyyy-MM-ddTHH:mm:ssZ')
     [System.IO.File]::WriteAllLines(
         (Join-Path $RuntimeDir 'sandbox.meta'),
@@ -540,6 +601,7 @@ function Start-SandboxStack {
             "HTTPS_PORT=$Port",
             "TTL_MINUTES=$TtlMinutes",
             "STARTED_EPOCH=$nowEpoch",
+            "EXPIRES_EPOCH=$expEpoch",
             "EXPIRES_AT=$expUtc",
             "INITIAL_TRACK=$Track"
         ),
@@ -581,11 +643,77 @@ function Start-SandboxStack {
     Write-Host "  Isolation:        ZERO mounts to oscar_postgres_data, oscar_oscar_state,"
     Write-Host "                    or Parquet archive (archive.enabled = false)"
     Write-Host "  Stop & Flush:     .\oscar.bat sandbox stop"
+    Write-Host "  Extend Session:   .\oscar.bat sandbox extend -Minutes 120"
     Write-Host "========================================================================`n" -ForegroundColor Yellow
+}
+
+function Extend-SandboxStack {
+    param([int]$AddMinutes = 120)
+    if ($AddMinutes -lt 15 -or $AddMinutes -gt 240) {
+        throw 'Extend duration must be between 15 and 240 minutes.'
+    }
+    if (-not (Test-SandboxRunning)) {
+        throw 'Training Sandbox is not currently running.'
+    }
+    $nowEpoch = Get-SandboxNowEpoch
+    $curExp = Get-SandboxExpiryEpoch
+    $baseExp = if ($null -ne $curExp -and $curExp -gt $nowEpoch) { [int64]$curExp } else { $nowEpoch }
+    $newExp = $baseExp + ([int64]$AddMinutes * 60)
+    $maxExp = $nowEpoch + (480 * 60)
+    if ($newExp -gt $maxExp) { $newExp = $maxExp }
+
+    $metaFile = Join-Path $RuntimeDir 'sandbox.meta'
+    $curPort = $Port
+    $startedEpoch = $nowEpoch
+    $curTrack = $Track
+    if (Test-Path -LiteralPath $metaFile) {
+        $curPort = [int](Get-EnvFileValue -Key 'HTTPS_PORT' -DefaultValue '8444' -FilePath $metaFile)
+        $startedRaw = Get-EnvFileValue -Key 'STARTED_EPOCH' -DefaultValue "$nowEpoch" -FilePath $metaFile
+        if ($startedRaw -match '^\d+$') { $startedEpoch = [int64]$startedRaw }
+        $curTrack = Get-EnvFileValue -Key 'INITIAL_TRACK' -DefaultValue 'operator' -FilePath $metaFile
+    }
+    $newTtl = [int][Math]::Max(15, [Math]::Ceiling(($newExp - $startedEpoch) / 60.0))
+    $remMin = [int][Math]::Max(1, [Math]::Ceiling(($newExp - $nowEpoch) / 60.0))
+    $epochOrigin = New-Object DateTime(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+    $newExpUtcDt = $epochOrigin.AddSeconds($newExp)
+    $newExpUtc = $newExpUtcDt.ToString('yyyy-MM-ddTHH:mm:ssZ')
+
+    New-Item -ItemType Directory -Path $RuntimeDir -Force | Out-Null
+    [System.IO.File]::WriteAllLines(
+        $metaFile,
+        @(
+            "HTTPS_PORT=$curPort",
+            "TTL_MINUTES=$newTtl",
+            "STARTED_EPOCH=$startedEpoch",
+            "EXPIRES_EPOCH=$newExp",
+            "EXPIRES_AT=$newExpUtc",
+            "INITIAL_TRACK=$curTrack"
+        ),
+        $Utf8NoBom
+    )
+    try {
+        $expireAtLocal = $newExpUtcDt.ToLocalTime()
+        if ($expireAtLocal -le (Get-Date).AddSeconds(5)) {
+            $expireAtLocal = (Get-Date).AddSeconds(5)
+        }
+        $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $taskAction = New-ScheduledTaskAction -Execute $psExe -Argument "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$SelfScript`" stop" -WorkingDirectory $ScriptRoot
+        $taskTrigger = New-ScheduledTaskTrigger -Once -At $expireAtLocal
+        $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+        $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        Register-ScheduledTask -TaskName 'OSCAR-Sandbox-Expiry' -Action $taskAction -Trigger $taskTrigger -Settings $taskSettings -Principal $taskPrincipal -Force | Out-Null
+    } catch {}
+    $msg = "Extended Training Sandbox session (+$AddMinutes min; $remMin min remaining, expires $newExpUtc, max 8h cap)."
+    Write-BridgeStatusJson ([ordered]@{ requestId = ''; action = 'extend'; state = 'COMPLETED'; startedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); message = $msg })
+    return $msg
 }
 
 switch ($Action.ToLowerInvariant()) {
     'start' { Start-SandboxStack }
+    'extend' {
+        $extMsg = Extend-SandboxStack -AddMinutes $Minutes
+        Write-Host $extMsg -ForegroundColor Green
+    }
     'reset' { Start-SandboxStack }
     'stop' {
         Stop-SandboxStack
@@ -641,6 +769,7 @@ switch ($Action.ToLowerInvariant()) {
     default {
         Write-Host 'Usage:'
         Write-Host '  .\oscar.bat sandbox start [-Port 8444] [-TtlMinutes 120] [-Track operator|supervisor|administrator]'
+        Write-Host '  .\oscar.bat sandbox extend [-Minutes 120]'
         Write-Host '  .\oscar.bat sandbox stop'
         Write-Host '  .\oscar.bat sandbox reset [-Port 8444] [-TtlMinutes 120]'
         Write-Host '  .\oscar.bat sandbox status [-Json]'
