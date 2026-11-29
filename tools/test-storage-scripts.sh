@@ -4187,16 +4187,18 @@ if command -v pwsh >/dev/null 2>&1; then
     mkdir -p "$legacy_binding_powershell" "$legacy_custom_powershell" \
         "$legacy_duplicate_powershell" "$current_missing_powershell" \
         "$legacy_upgrade_path_powershell" "$legacy_duplicate_root_powershell"
-    write_391_env_fixture "$legacy_binding_powershell/.env"
-    write_391_env_fixture "$legacy_custom_powershell/.env"
-    write_391_env_fixture "$legacy_duplicate_powershell/.env"
-    write_391_env_fixture "$current_missing_powershell/.env"
-    write_391_env_fixture "$legacy_upgrade_path_powershell/.env"
-    write_391_env_fixture "$legacy_duplicate_root_powershell/.env"
+    write_40_env_fixture "$legacy_binding_powershell/.env" 3.9.1
+    write_40_env_fixture "$legacy_custom_powershell/.env" 4.0.0
+    sed -i.bak '/^OSCAR_BACKUP_KEY_FILE=/d' "$legacy_custom_powershell/.env"
+    rm -f "$legacy_custom_powershell/.env.bak"
     printf 'OSCAR_BACKUP_KEY_FILE=C:\\source\\keys\\backup-key.txt\n' >>"$legacy_custom_powershell/.env"
-    printf 'OSCAR_BACKUP_KEY_FILE=./secrets/backup-key.txt\nOSCAR_BACKUP_KEY_FILE=./secrets/backup-key.txt\n' >>"$legacy_duplicate_powershell/.env"
-    sed -i.bak 's/^OSCAR_VERSION=3\.9\.1$/OSCAR_VERSION=3.11.0/' "$current_missing_powershell/.env"
+    write_40_env_fixture "$legacy_duplicate_powershell/.env" 4.0.0
+    printf 'OSCAR_BACKUP_KEY_FILE=./secrets/backup-key.txt\n' >>"$legacy_duplicate_powershell/.env"
+    write_40_env_fixture "$current_missing_powershell/.env" 4.0.0
+    sed -i.bak '/^OSCAR_BACKUP_KEY_FILE=/d' "$current_missing_powershell/.env"
     rm -f "$current_missing_powershell/.env.bak"
+    write_40_env_fixture "$legacy_upgrade_path_powershell/.env" 4.0.0
+    write_40_env_fixture "$legacy_duplicate_root_powershell/.env" 4.0.0
     printf 'OSCAR_ARCHIVE_DIR=C:\\one\nOSCAR_ARCHIVE_DIR=C:\\two\n' >>"$legacy_duplicate_root_powershell/.env"
     STORAGE_SETUP_PATH="$setup_powershell_script" \
     LEGACY_BINDING_FIXTURE="$legacy_binding_powershell" \
