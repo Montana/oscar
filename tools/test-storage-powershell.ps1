@@ -1909,6 +1909,36 @@ public static class OscarLongPathTestHelper {
         }
     }
 
+    # Verify oscar-update.ps1 SemVer & 4.0+ floor guards under strict-mode Windows PowerShell 5.1
+    # (guards against cross-function $Matches scoping failures under Set-StrictMode).
+    & {
+        $env:OSCAR_UPDATE_TEST_MODE = '1'
+        try {
+            . $updateScript -Action help
+            foreach ($valid40 in @('4.0.0', '4.0.0-dev.1', '4.1.2-rc.1', '5.0.0')) {
+                Assert-SemVerFormat $valid40
+                Assert-SemVer40 $valid40
+            }
+            foreach ($pre40 in @('3.12.2', '3.9.2', '0.9.0')) {
+                Assert-SemVerFormat $pre40
+                $rejected = $false
+                try { Assert-SemVer40 $pre40 } catch { $rejected = $_.Exception.Message.Contains('requires OSCAR 4.0.0 or newer') }
+                Assert-True $rejected "oscar-update.ps1 Assert-SemVer40 did not reject pre-4.0 version '$pre40'."
+            }
+            foreach ($invalidVer in @('', '4.0', 'v4.0.0', 'latest')) {
+                $rejected = $false
+                try { Assert-SemVer40 $invalidVer } catch { $rejected = $_.Exception.Message.Contains('Invalid release version format') }
+                Assert-True $rejected "oscar-update.ps1 Assert-SemVer40 did not reject invalid version '$invalidVer'."
+            }
+            Assert-True (Test-SemVerGreater -A '4.0.0' -B '4.0.0-dev.1') 'Test-SemVerGreater must treat GA 4.0.0 as newer than 4.0.0-dev.1.'
+            Assert-True (-not (Test-SemVerGreater -A '4.0.0-dev.1' -B '4.0.0')) 'Test-SemVerGreater must not treat 4.0.0-dev.1 as newer than GA 4.0.0.'
+            Assert-True ((Assert-ChannelArg 'stable') -ceq 'stable') 'Assert-ChannelArg failed for stable.'
+            Assert-True ((Assert-ChannelArg 'dev') -ceq 'dev') 'Assert-ChannelArg failed for dev.'
+        } finally {
+            Remove-Item Env:OSCAR_UPDATE_TEST_MODE -ErrorAction SilentlyContinue
+        }
+    }
+
     Write-Host 'OSCAR Windows PowerShell 5.1 storage safety tests passed.' -ForegroundColor Green
 } finally {
     Remove-Item Env:OSCAR_STORAGE_TEST_MODE -ErrorAction SilentlyContinue

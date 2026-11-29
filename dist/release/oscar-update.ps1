@@ -50,6 +50,9 @@ for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
         '-backupfirst' { $BackupFirst = [switch]::Present }
         '--json' { $Json = [switch]::Present }
         '-json' { $Json = [switch]::Present }
+        '--yes' { }
+        '-yes' { }
+        '-y' { }
         default {
             if ($Action.ToLowerInvariant() -eq 'channel' -and (-not $Channel)) {
                 $Channel = [string]$ExtraArgs[$i]
@@ -104,7 +107,9 @@ function Assert-SemVerFormat {
 
 function Assert-SemVer40 {
     param([string]$Ver)
-    Assert-SemVerFormat $Ver
+    if ($Ver -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$') {
+        throw "Invalid release version format: $Ver"
+    }
     $maj = [int]$Matches[1]
     if ($maj -lt 4) {
         throw "In-place system update requires OSCAR 4.0.0 or newer (received $Ver)."
@@ -528,7 +533,13 @@ function Invoke-SystemUpgrade {
                 & $curlExe -fL --retry 2 --connect-timeout 15 -A 'OSCAR-SystemUpdater/4.0' -o $dlDest $dlUrl
                 if ($LASTEXITCODE -ne 0) { throw "Download failed for $dlUrl" }
             } else {
-                Invoke-WebRequest -UseBasicParsing -Uri $dlUrl -OutFile $dlDest -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/4.0' }
+                $prevProgress = $ProgressPreference
+                $ProgressPreference = 'SilentlyContinue'
+                try {
+                    Invoke-WebRequest -UseBasicParsing -Uri $dlUrl -OutFile $dlDest -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/4.0' }
+                } finally {
+                    $ProgressPreference = $prevProgress
+                }
             }
             $ZipSource = $dlDest
         }
@@ -690,6 +701,10 @@ function Invoke-PollBridge {
     }
 }
 
+if ($env:OSCAR_UPDATE_TEST_MODE -eq '1') {
+    return
+}
+
 switch ($Action.ToLowerInvariant()) {
     'check' {
         $cur = Get-OscarVersion
@@ -728,7 +743,8 @@ switch ($Action.ToLowerInvariant()) {
         if ($Staged -and (-not $zipPath)) {
             throw 'Use GUI Apply on staged bundles or specify -FromZip <path-to-oscar.zip>.'
         }
-        Invoke-SystemUpgrade -TargetVer $Version -ZipSource $zipPath -ExpectedSha $Sha256 -CreateBackupFirst ([bool]$BackupFirst) -ReqId "cli-$([int][double]::Parse((Get-Date -UFormat %s)))" -JobAction 'cli-upgrade' -TargetChannel $reqChan
+        $unixNow = [int64][Math]::Floor(([DateTime]::UtcNow - [DateTime]::SpecifyKind([DateTime]'1970-01-01', [DateTimeKind]::Utc)).TotalSeconds)
+        Invoke-SystemUpgrade -TargetVer $Version -ZipSource $zipPath -ExpectedSha $Sha256 -CreateBackupFirst ([bool]$BackupFirst) -ReqId "cli-$unixNow" -JobAction 'cli-upgrade' -TargetChannel $reqChan
     }
     'upgrade' {
         $reqChan = if ($Channel) { Assert-ChannelArg $Channel } else { '' }
