@@ -649,7 +649,7 @@ function Invoke-Sync([string[]]$Tokens) {
             foreach ($t in @('server.crt', 'server.key')) {
                 Copy-Item -LiteralPath (Join-Path $ScriptRoot "tls\$t") -Destination (Join-Path $depStageDir "tls\$t") -Force
             }
-            foreach ($relC in @('.dockerignore', '.env.example', 'DEPLOYMENT.md', 'QUICKSTART.md', 'compose.yaml', 'compose.octelium.yaml',
+            foreach ($relC in @('.dockerignore', '.env.example', 'DEPLOYMENT.md', 'QUICKSTART.md', 'compose.yaml', 'compose.tunnel.yaml',
                 'oscar.sh', 'oscar.bat', 'oscar-setup.sh', 'oscar-setup.ps1', 'oscar-storage.sh', 'oscar-storage.ps1',
                 'oscar-usb-backup.sh', 'oscar-usb-backup.ps1', 'oscar-usb-backup-engine.sh',
                 'configure-ubuntu-host.sh', 'configure-windows-host.ps1', 'validate-storage-archive.sh')) {
@@ -659,12 +659,19 @@ function Invoke-Sync([string[]]$Tokens) {
                 }
             }
             $raDir = Join-Path (Split-Path -Parent $archiveReal) 'remote-access'
-            if (Test-Path -LiteralPath (Join-Path $raDir 'octelium.env')) {
+            if (Test-Path -LiteralPath (Join-Path $raDir 'tunnel.env')) {
                 $raStage = Join-Path $winStageIn 'remote-access-src'
                 New-Item -ItemType Directory -Path $raStage -Force | Out-Null
-                Copy-Item -LiteralPath (Join-Path $raDir 'octelium.env') -Destination (Join-Path $raStage 'octelium.env') -Force
-                if (Test-Path -LiteralPath (Join-Path $raDir 'octelium-token.txt')) {
-                    Copy-Item -LiteralPath (Join-Path $raDir 'octelium-token.txt') -Destination (Join-Path $raStage 'octelium-token.txt') -Force
+                Copy-Item -LiteralPath (Join-Path $raDir 'tunnel.env') -Destination (Join-Path $raStage 'tunnel.env') -Force
+                if (Test-Path -LiteralPath (Join-Path $raDir 'tunnel-auth-key.txt')) {
+                    Copy-Item -LiteralPath (Join-Path $raDir 'tunnel-auth-key.txt') -Destination (Join-Path $raStage 'tunnel-auth-key.txt') -Force
+                }
+                $tsStateNode = Join-Path (Join-Path (Join-Path $raDir 'state') 'node') 'tailscaled.state'
+                $tsStateFlat = Join-Path (Join-Path $raDir 'state') 'tailscaled.state'
+                if (Test-Path -LiteralPath $tsStateNode -PathType Leaf) {
+                    Copy-Item -LiteralPath $tsStateNode -Destination (Join-Path $raStage 'tailscaled.state') -Force
+                } elseif (Test-Path -LiteralPath $tsStateFlat -PathType Leaf) {
+                    Copy-Item -LiteralPath $tsStateFlat -Destination (Join-Path $raStage 'tailscaled.state') -Force
                 }
             }
 
@@ -782,16 +789,17 @@ for s in oscar-admin-password.txt oscar-db-password.txt postgres-bootstrap-passw
     cp -f "/stage/deployment/secrets/$s" "/tmp/work/sec/secrets/$s"
 done
 cp -f /stage/deployment/tls/server.crt /stage/deployment/tls/server.key /tmp/work/sec/tls/
-if [[ -d /stage/remote-access-src && -f /stage/remote-access-src/octelium.env && ! -L /stage/remote-access-src/octelium.env ]]; then
+if [[ -d /stage/remote-access-src && -f /stage/remote-access-src/tunnel.env && ! -L /stage/remote-access-src/tunnel.env ]]; then
     mkdir -p /tmp/work/sec/remote-access
-    cp -f /stage/remote-access-src/octelium.env /tmp/work/sec/remote-access/octelium.env
-    [[ -f /stage/remote-access-src/octelium-token.txt && ! -L /stage/remote-access-src/octelium-token.txt ]] && cp -f /stage/remote-access-src/octelium-token.txt /tmp/work/sec/remote-access/octelium-token.txt || true
+    cp -f /stage/remote-access-src/tunnel.env /tmp/work/sec/remote-access/tunnel.env
+    [[ -f /stage/remote-access-src/tunnel-auth-key.txt && ! -L /stage/remote-access-src/tunnel-auth-key.txt ]] && cp -f /stage/remote-access-src/tunnel-auth-key.txt /tmp/work/sec/remote-access/tunnel-auth-key.txt || true
+    [[ -f /stage/remote-access-src/tailscaled.state && ! -L /stage/remote-access-src/tailscaled.state ]] && cp -f /stage/remote-access-src/tailscaled.state /tmp/work/sec/remote-access/tailscaled.state || true
 fi
 tar -C /tmp/work/sec -czf /tmp/work/sec.tar.gz .
 openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:/stage/backup-key.txt -in /tmp/work/sec.tar.gz -out /stage/out/deployment-secrets.tar.gz.enc
 
 rel_files=()
-for c in .dockerignore .env.example DEPLOYMENT.md QUICKSTART.md compose.yaml compose.octelium.yaml \
+for c in .dockerignore .env.example DEPLOYMENT.md QUICKSTART.md compose.yaml compose.tunnel.yaml \
     oscar.sh oscar.bat oscar-setup.sh oscar-setup.ps1 oscar-storage.sh oscar-storage.ps1 \
     oscar-usb-backup.sh oscar-usb-backup.ps1 oscar-usb-backup-engine.sh \
     configure-ubuntu-host.sh configure-windows-host.ps1 validate-storage-archive.sh; do

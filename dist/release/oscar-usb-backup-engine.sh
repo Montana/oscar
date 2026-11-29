@@ -641,11 +641,16 @@ cmd_pack_sync() {
         cp -f "/deployment/secrets/$sec" "$scratch/secret-stage/secrets/$sec"
     done
     cp -f /deployment/tls/server.crt /deployment/tls/server.key "$scratch/secret-stage/tls/"
-    if [[ -d /remote-access-src && -f /remote-access-src/octelium.env && ! -L /remote-access-src/octelium.env ]]; then
+    if [[ -d /remote-access-src && -f /remote-access-src/tunnel.env && ! -L /remote-access-src/tunnel.env ]]; then
         mkdir -p "$scratch/secret-stage/remote-access"
-        cp -f /remote-access-src/octelium.env "$scratch/secret-stage/remote-access/octelium.env"
-        if [[ -f /remote-access-src/octelium-token.txt && ! -L /remote-access-src/octelium-token.txt ]]; then
-            cp -f /remote-access-src/octelium-token.txt "$scratch/secret-stage/remote-access/octelium-token.txt"
+        cp -f /remote-access-src/tunnel.env "$scratch/secret-stage/remote-access/tunnel.env"
+        if [[ -f /remote-access-src/tunnel-auth-key.txt && ! -L /remote-access-src/tunnel-auth-key.txt ]]; then
+            cp -f /remote-access-src/tunnel-auth-key.txt "$scratch/secret-stage/remote-access/tunnel-auth-key.txt"
+        fi
+        if [[ -f /remote-access-src/state/node/tailscaled.state && ! -L /remote-access-src/state/node/tailscaled.state ]]; then
+            cp -f /remote-access-src/state/node/tailscaled.state "$scratch/secret-stage/remote-access/tailscaled.state"
+        elif [[ -f /remote-access-src/state/tailscaled.state && ! -L /remote-access-src/state/tailscaled.state ]]; then
+            cp -f /remote-access-src/state/tailscaled.state "$scratch/secret-stage/remote-access/tailscaled.state"
         fi
     fi
     tar -C "$scratch/secret-stage" -czf "$scratch/secrets.tar.gz" .
@@ -656,7 +661,7 @@ cmd_pack_sync() {
     # 5. Release Config Archive & Epoch Metadata
     local -a rel_files=()
     local candidate
-    for candidate in .dockerignore .env.example DEPLOYMENT.md QUICKSTART.md compose.yaml compose.octelium.yaml \
+    for candidate in .dockerignore .env.example DEPLOYMENT.md QUICKSTART.md compose.yaml compose.tunnel.yaml \
         oscar.sh oscar.bat oscar-setup.sh oscar-setup.ps1 oscar-storage.sh oscar-storage.ps1 \
         oscar-usb-backup.sh oscar-usb-backup.ps1 oscar-usb-backup-engine.sh \
         configure-ubuntu-host.sh configure-windows-host.ps1 validate-storage-archive.sh; do

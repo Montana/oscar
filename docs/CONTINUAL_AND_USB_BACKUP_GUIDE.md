@@ -37,7 +37,7 @@ For the single-snapshot quiesced recovery workflow (`OSCAR_BACKUP_MODE=single` v
    - `prepare-drive` formats USB SSDs as **`NTFS`** (`OSCAR_BACKUP` label) by default on **both** Ubuntu Server 24.04 (using Ubuntu's mainline Linux kernel `ntfs3` driver + `ntfs-3g`) and Windows 11.
    - Because `NTFS` mounts natively on **Windows 11**, **macOS** (native Finder read support), and **Linux**, a visiting data administrator can plug the ejected USB SSD into **any** field laptop and copy it onto a second drive at `600–900 MB/s` sequential speed (`--filesystem ext4` is also supported on Ubuntu if only Linux laptops are used).
 3. **Store `secrets/backup-key.txt` Separately from the USB SSD:**
-   - Every snapshot encrypts `.env`, `secrets/`, `tls/`, and optional Octelium `remote-access/` credentials with **AES-256-CBC (PBKDF2)** and signs `LATEST` + `SHA256SUMS.hmac` with **HMAC-SHA256** using `secrets/backup-key.txt`.
+   - Every snapshot encrypts `.env`, `secrets/`, `tls/`, and optional Zero-Trust WireGuard `remote-access/` credentials (`tunnel.env`, `tailscaled.state`) with **AES-256-CBC (PBKDF2)** and signs `LATEST` + `SHA256SUMS.hmac` with **HMAC-SHA256** using `secrets/backup-key.txt`.
    - Copy `secrets/backup-key.txt` to your organization's password manager or off-site escrow **immediately after running `prepare-drive`**. Never store the only copy of `backup-key.txt` on the same USB SSD.
 
 ---
@@ -221,12 +221,12 @@ sudo bash oscar.sh usb-backup restore \
 
 What `usb-backup restore` verifies and performs automatically:
 1. **Cryptographic Deep Verification:** Authenticates `LATEST` HMAC + `SHA256SUMS.hmac`, hashes **every byte** of every multi-year Parquet and media/CSV `.tar` pack (`--deep`), verifies secret decryptability, and runs `pg_verifybackup` on the PostgreSQL cluster before modifying the target host.
-2. **Credentials & Deployment Identity:** Installs `.env`, `secrets/`, `tls/`, and optional Octelium `remote-access/` credentials, creates `oscar_oscar_state` and `oscar_postgres_data` labeled with the original `OSCAR_DEPLOYMENT_ID`, and stamps `.oscar-storage-root` on `OSCAR_ARCHIVE_DIR`.
+2. **Credentials & Deployment Identity:** Installs `.env`, `secrets/`, `tls/`, and optional Zero-Trust WireGuard `remote-access/` credentials, creates `oscar_oscar_state` and `oscar_postgres_data` labeled with the original `OSCAR_DEPLOYMENT_ID`, and stamps `.oscar-storage-root` on `OSCAR_ARCHIVE_DIR`.
 3. **High-Speed Sequential Extraction:** Streams uncompressed `packs/archive/*.tar` and `packs/state/*.tar` at full NVMe speed (`~10–15 minutes` for a `400 GiB` 5-year 50-lane archive, honoring Day-30 secondary-JPEG pruning via `live-immutable-paths.txt.gz`).
 4. **PostgreSQL Timeline Promotion & Service Bring-Up:** Prepares `pg_basebackup` via `oscar-prepare-restore`, promotes PostgreSQL onto a clean timeline (`archive_mode=off`), clears recovery settings, and starts `postgres -> oscar -> gateway`.
 5. **Testing a Restore on the Same LAN as a Live Portal (`Safe Bench / DR Clone Isolation`):**
-   - Because a restored snapshot carries all live RPM (`10001`), camera (`554`/`8554`), and Octelium tunnel settings, starting a restored test clone on the **same network** while the production portal is still running would otherwise compete for single-client RPM TCP sockets and tunnel sessions.
-   - When restoring via **`sudo oscar-wizard`** (or `sudo bash oscar.sh wizard --mode usb-restore --bench-isolation`), choose **Yes — Safe Bench / DR Drill Mode**: OSCAR automatically installs a `DOCKER-USER` `tcp-reset` outbound container guard and sets `OCTELIUM_ENABLED=false` on the test clone so you can inspect 100% of restored Parquet data, keyframes, reports, and users in the browser with zero traffic sent toward live lane sensors (`sudo iptables -F DOCKER-USER` lifts isolation when cutting over into production).
+   - Because a restored snapshot carries all live RPM (`10001`), camera (`554`/`8554`), and Zero-Trust WireGuard tunnel settings, starting a restored test clone on the **same network** while the production portal is still running would otherwise compete for single-client RPM TCP sockets and tunnel sessions.
+   - When restoring via **`sudo oscar-wizard`** (or `sudo bash oscar.sh wizard --mode usb-restore --bench-isolation`), choose **Yes — Safe Bench / DR Drill Mode**: OSCAR automatically installs a `DOCKER-USER` `tcp-reset` outbound container guard and sets `TUNNEL_ENABLED=false` on the test clone so you can inspect 100% of restored Parquet data, keyframes, reports, and users in the browser with zero traffic sent toward live lane sensors (`sudo iptables -F DOCKER-USER` lifts isolation when cutting over into production).
 
 ---
 

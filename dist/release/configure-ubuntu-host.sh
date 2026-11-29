@@ -117,7 +117,7 @@ list_physical_nics() {
         [[ -e $dev ]] || continue
         name=${dev##*/}
         case "$name" in
-            lo|docker*|br-*|veth*|vnet*|virbr*|cni*|flannel*|cali*|tun*|tap*|wg*|tailscale*|octelium*|sit*|ip6tnl*|gre*|erspan*|bond_masters)
+            lo|docker*|br-*|veth*|vnet*|virbr*|cni*|flannel*|cali*|tun*|tap*|wg*|tailscale*|sit*|ip6tnl*|gre*|erspan*|bond_masters)
                 continue
                 ;;
         esac

@@ -219,13 +219,16 @@ tls/server.crt
 tls/server.key
 EOF
         if grep -Fxq -- "$(printf 'd\tremote-access')" "$records"; then
-            grep -Fxq -- "$(printf -- '-\tremote-access/octelium.env')" "$records" || {
-                echo 'deployment-secrets remote-access directory must contain regular file octelium.env' >&2
+            grep -Fxq -- "$(printf -- '-\tremote-access/tunnel.env')" "$records" || {
+                echo 'deployment-secrets remote-access directory must contain regular file tunnel.env' >&2
                 return 1
             }
-            printf 'remote-access\nremote-access/octelium.env\n' >>"$expected"
-            if grep -Fxq -- "$(printf -- '-\tremote-access/octelium-token.txt')" "$records"; then
-                printf 'remote-access/octelium-token.txt\n' >>"$expected"
+            printf 'remote-access\nremote-access/tunnel.env\n' >>"$expected"
+            if grep -Fxq -- "$(printf -- '-\tremote-access/tunnel-auth-key.txt')" "$records"; then
+                printf 'remote-access/tunnel-auth-key.txt\n' >>"$expected"
+            fi
+            if grep -Fxq -- "$(printf -- '-\tremote-access/tailscaled.state')" "$records"; then
+                printf 'remote-access/tailscaled.state\n' >>"$expected"
             fi
         fi
         cut -f2- "$records" | LC_ALL=C sort >"$sorted_names"

@@ -749,7 +749,7 @@ cmd_sync() {
 
     local -a extra_vols=()
     local ra_dir="$(dirname "$archive_real")/remote-access"
-    if [[ -d $ra_dir && -f "$ra_dir/octelium.env" && ! -L "$ra_dir/octelium.env" ]]; then
+    if [[ -d $ra_dir && -f "$ra_dir/tunnel.env" && ! -L "$ra_dir/tunnel.env" ]]; then
         extra_vols+=(--volume "$ra_dir:/remote-access-src:ro")
     fi
 
@@ -1097,19 +1097,28 @@ cmd_restore() {
     [[ -f "$script_dir/secrets/backup-key.txt" ]] && chmod 0600 "$script_dir/secrets/backup-key.txt" || true
     chmod 0600 "$script_dir/.env"
 
-    if [[ -d "$creds_stage/remote-access" && -f "$creds_stage/remote-access/octelium.env" ]]; then
+    if [[ -d "$creds_stage/remote-access" && -f "$creds_stage/remote-access/tunnel.env" ]]; then
         local target_ra_dir="$(dirname "$target_archive")/remote-access"
-        install -d -m 0700 "$target_ra_dir"
-        if [[ -f "$creds_stage/remote-access/octelium-token.txt" ]]; then
-            cp -f "$creds_stage/remote-access/octelium-token.txt" "$target_ra_dir/octelium-token.txt"
-            chown 10002:10002 "$target_ra_dir/octelium-token.txt" 2>/dev/null || chmod 0644 "$target_ra_dir/octelium-token.txt"
-            chmod 0400 "$target_ra_dir/octelium-token.txt" 2>/dev/null || true
+        local target_state_dir="$target_ra_dir/state"
+        install -d -m 0700 "$target_ra_dir" "$target_state_dir"
+        chown 10002:10002 "$target_state_dir" 2>/dev/null || chmod 0777 "$target_state_dir" 2>/dev/null || true
+        if [[ -f "$creds_stage/remote-access/tunnel-auth-key.txt" ]]; then
+            cp -f "$creds_stage/remote-access/tunnel-auth-key.txt" "$target_ra_dir/tunnel-auth-key.txt"
+            chown 10002:10002 "$target_ra_dir/tunnel-auth-key.txt" 2>/dev/null || chmod 0644 "$target_ra_dir/tunnel-auth-key.txt"
+            chmod 0400 "$target_ra_dir/tunnel-auth-key.txt" 2>/dev/null || true
         fi
-        awk -F= -v tok="$target_ra_dir/octelium-token.txt" '
-            $1 == "OCTELIUM_TOKEN_FILE" { print "OCTELIUM_TOKEN_FILE=" tok; next }
+        if [[ -f "$creds_stage/remote-access/tailscaled.state" ]]; then
+            install -d -m 0700 "$target_state_dir/node"
+            cp -f "$creds_stage/remote-access/tailscaled.state" "$target_state_dir/node/tailscaled.state"
+            chown -R 10002:10002 "$target_state_dir" 2>/dev/null || true
+            chmod 0600 "$target_state_dir/node/tailscaled.state" 2>/dev/null || true
+        fi
+        awk -F= -v keyf="$target_ra_dir/tunnel-auth-key.txt" -v sdir="$target_state_dir" '
+            $1 == "TUNNEL_AUTH_KEY_FILE" { print "TUNNEL_AUTH_KEY_FILE=" keyf; next }
+            $1 == "TUNNEL_STATE_DIR" { print "TUNNEL_STATE_DIR=" sdir; next }
             { print }
-        ' "$creds_stage/remote-access/octelium.env" >"$target_ra_dir/octelium.env"
-        chmod 0600 "$target_ra_dir/octelium.env"
+        ' "$creds_stage/remote-access/tunnel.env" >"$target_ra_dir/tunnel.env"
+        chmod 0600 "$target_ra_dir/tunnel.env"
     fi
 
     # Ensure external volumes exist with exact deployment_id label

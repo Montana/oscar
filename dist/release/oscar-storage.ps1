@@ -2714,24 +2714,32 @@ tar --exclude='./archive' --exclude='./backups' --exclude='./duckdb-tmp' --exclu
     $encryptedSecrets = Join-Path $work 'deployment-secrets.tar.gz.enc'
     [IO.File]::WriteAllBytes($encryptedSecrets, [byte[]]@())
     $remoteAccessSrc = Join-Path (Split-Path -Parent $ArchiveDirectory) 'remote-access'
-    $remoteAccessCfg = Join-Path $remoteAccessSrc 'octelium.env'
+    $remoteAccessCfg = Join-Path $remoteAccessSrc 'tunnel.env'
     $secretVolumes = @('--volume', "${ScriptRoot}:/deployment:ro", '--volume', "${encryptedSecrets}:/deployment-secrets.tar.gz.enc", '--volume', "${BackupKeyFile}:/backup-key.txt:ro")
     if ((Test-Path -LiteralPath $remoteAccessSrc -PathType Container) -and (Test-Path -LiteralPath $remoteAccessCfg -PathType Leaf)) {
         $secretVolumes += @('--volume', "${remoteAccessSrc}:/remote-access-src:ro")
     }
     $encryptSecrets = @'
-if [ -d /remote-access-src ] && [ -f /remote-access-src/octelium.env ] && [ ! -L /remote-access-src/octelium.env ]; then
+if [ -d /remote-access-src ] && [ -f /remote-access-src/tunnel.env ] && [ ! -L /remote-access-src/tunnel.env ]; then
     mkdir -p /tmp/secret-stage/secrets /tmp/secret-stage/tls /tmp/secret-stage/remote-access
     cp /deployment/.env /tmp/secret-stage/.env
     cp /deployment/secrets/backup-key.txt /deployment/secrets/oscar-admin-password.txt /deployment/secrets/oscar-db-password.txt /deployment/secrets/postgres-bootstrap-password.txt /tmp/secret-stage/secrets/
     cp /deployment/tls/server.crt /deployment/tls/server.key /tmp/secret-stage/tls/
-    cp /remote-access-src/octelium.env /tmp/secret-stage/remote-access/octelium.env
-    if [ -f /remote-access-src/octelium-token.txt ] && [ ! -L /remote-access-src/octelium-token.txt ]; then
-        cp /remote-access-src/octelium-token.txt /tmp/secret-stage/remote-access/octelium-token.txt
-        tar -C /tmp/secret-stage --no-recursion -czf /tmp/secrets.tar.gz .env secrets secrets/backup-key.txt secrets/oscar-admin-password.txt secrets/oscar-db-password.txt secrets/postgres-bootstrap-password.txt tls tls/server.crt tls/server.key remote-access remote-access/octelium.env remote-access/octelium-token.txt
-    else
-        tar -C /tmp/secret-stage --no-recursion -czf /tmp/secrets.tar.gz .env secrets secrets/backup-key.txt secrets/oscar-admin-password.txt secrets/oscar-db-password.txt secrets/postgres-bootstrap-password.txt tls tls/server.crt tls/server.key remote-access remote-access/octelium.env
+    cp /remote-access-src/tunnel.env /tmp/secret-stage/remote-access/tunnel.env
+    secret_entries=".env secrets secrets/backup-key.txt secrets/oscar-admin-password.txt secrets/oscar-db-password.txt secrets/postgres-bootstrap-password.txt tls tls/server.crt tls/server.key remote-access remote-access/tunnel.env"
+    if [ -f /remote-access-src/tunnel-auth-key.txt ] && [ ! -L /remote-access-src/tunnel-auth-key.txt ]; then
+        cp /remote-access-src/tunnel-auth-key.txt /tmp/secret-stage/remote-access/tunnel-auth-key.txt
+        secret_entries="$secret_entries remote-access/tunnel-auth-key.txt"
     fi
+    if [ -f /remote-access-src/state/node/tailscaled.state ] && [ ! -L /remote-access-src/state/node/tailscaled.state ]; then
+        cp /remote-access-src/state/node/tailscaled.state /tmp/secret-stage/remote-access/tailscaled.state
+        secret_entries="$secret_entries remote-access/tailscaled.state"
+    elif [ -f /remote-access-src/state/tailscaled.state ] && [ ! -L /remote-access-src/state/tailscaled.state ]; then
+        cp /remote-access-src/state/tailscaled.state /tmp/secret-stage/remote-access/tailscaled.state
+        secret_entries="$secret_entries remote-access/tailscaled.state"
+    fi
+    # Fixed ASCII paths under /tmp/secret-stage; word splitting is intentional.
+    tar -C /tmp/secret-stage --no-recursion -czf /tmp/secrets.tar.gz $secret_entries
     rm -rf /tmp/secret-stage
 else
     tar -C /deployment --no-recursion -czf /tmp/secrets.tar.gz .env secrets secrets/backup-key.txt secrets/oscar-admin-password.txt secrets/oscar-db-password.txt secrets/postgres-bootstrap-password.txt tls tls/server.crt tls/server.key
@@ -3439,18 +3447,28 @@ function Install-PreparedDeploymentCredentials([string]$Source, [string]$Destina
         }
         Move-Item -LiteralPath (Join-Path $stage '.env'), (Join-Path $stage 'secrets'), (Join-Path $stage 'tls') -Destination $Destination
         $restoredRa = Join-Path $Source 'remote-access'
-        if ((Test-Path -LiteralPath $restoredRa -PathType Container) -and (Test-Path -LiteralPath (Join-Path $restoredRa 'octelium.env') -PathType Leaf)) {
+        if ((Test-Path -LiteralPath $restoredRa -PathType Container) -and (Test-Path -LiteralPath (Join-Path $restoredRa 'tunnel.env') -PathType Leaf)) {
             $targetRa = Join-Path (Split-Path -Parent $ArchiveDirectory) 'remote-access'
+            $targetStateDir = Join-Path $targetRa 'state'
             New-Item -ItemType Directory -Force -Path $targetRa | Out-Null
-            $restoredTok = Join-Path $restoredRa 'octelium-token.txt'
-            $targetTok = Join-Path $targetRa 'octelium-token.txt'
-            if (Test-Path -LiteralPath $restoredTok -PathType Leaf) {
-                Copy-Item -LiteralPath $restoredTok -Destination $targetTok -Force
+            New-Item -ItemType Directory -Force -Path $targetStateDir | Out-Null
+            $restoredKey = Join-Path $restoredRa 'tunnel-auth-key.txt'
+            $targetKey = Join-Path $targetRa 'tunnel-auth-key.txt'
+            if (Test-Path -LiteralPath $restoredKey -PathType Leaf) {
+                Copy-Item -LiteralPath $restoredKey -Destination $targetKey -Force
             }
-            $raLines = [IO.File]::ReadAllLines((Join-Path $restoredRa 'octelium.env')) | ForEach-Object {
-                if ($_ -match '^OCTELIUM_TOKEN_FILE=') { "OCTELIUM_TOKEN_FILE=$($targetTok -replace '\\', '/')" } else { $_ }
+            $restoredState = Join-Path $restoredRa 'tailscaled.state'
+            if (Test-Path -LiteralPath $restoredState -PathType Leaf) {
+                $targetNodeDir = Join-Path $targetStateDir 'node'
+                New-Item -ItemType Directory -Force -Path $targetNodeDir | Out-Null
+                Copy-Item -LiteralPath $restoredState -Destination (Join-Path $targetNodeDir 'tailscaled.state') -Force
             }
-            [IO.File]::WriteAllLines((Join-Path $targetRa 'octelium.env'), $raLines, $Utf8NoBom)
+            $raLines = [IO.File]::ReadAllLines((Join-Path $restoredRa 'tunnel.env')) | ForEach-Object {
+                if ($_ -match '^TUNNEL_AUTH_KEY_FILE=') { "TUNNEL_AUTH_KEY_FILE=$($targetKey -replace '\\', '/')" }
+                elseif ($_ -match '^TUNNEL_STATE_DIR=') { "TUNNEL_STATE_DIR=$($targetStateDir -replace '\\', '/')" }
+                else { $_ }
+            }
+            [IO.File]::WriteAllLines((Join-Path $targetRa 'tunnel.env'), $raLines, $Utf8NoBom)
         }
         $complete = $true
     } finally {

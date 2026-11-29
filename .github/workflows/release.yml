@@ -569,7 +569,7 @@ jobs:
               DEPLOYMENT.md
               QUICKSTART.md
               SHA256SUMS
-              compose.octelium.yaml
+              compose.tunnel.yaml
               compose.rpm-proxy.yaml
               compose.sandbox.yaml
               compose.yaml
@@ -670,7 +670,7 @@ jobs:
                 DEPLOYMENT.md \
                 QUICKSTART.md \
                 SHA256SUMS \
-                compose.octelium.yaml \
+                compose.tunnel.yaml \
                 compose.rpm-proxy.yaml \
                 compose.sandbox.yaml \
                 compose.yaml \

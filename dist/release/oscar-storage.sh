@@ -2192,25 +2192,32 @@ create_backup() (
         --volume "$backup_key_file:/backup-key.txt:ro"
     )
     remote_access_src="$(dirname "$archive_dir")/remote-access"
-    if [[ -d $remote_access_src && ! -L $remote_access_src && -f $remote_access_src/octelium.env && ! -L $remote_access_src/octelium.env ]]; then
+    if [[ -d $remote_access_src && ! -L $remote_access_src && -f $remote_access_src/tunnel.env && ! -L $remote_access_src/tunnel.env ]]; then
         secret_volumes+=(--volume "$remote_access_src:/remote-access-src:ro")
     fi
     docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
         --cap-add DAC_READ_SEARCH --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
         --workdir / --user 0 --entrypoint sh "${secret_volumes[@]}" \
         "$image" -eu -c \
-        'if [ -d /remote-access-src ] && [ -f /remote-access-src/octelium.env ] && [ ! -L /remote-access-src/octelium.env ]; then
+        'if [ -d /remote-access-src ] && [ -f /remote-access-src/tunnel.env ] && [ ! -L /remote-access-src/tunnel.env ]; then
              mkdir -p /tmp/secret-stage/secrets /tmp/secret-stage/tls /tmp/secret-stage/remote-access
              cp /deployment/.env /tmp/secret-stage/.env
              cp /deployment/secrets/backup-key.txt /deployment/secrets/oscar-admin-password.txt /deployment/secrets/oscar-db-password.txt /deployment/secrets/postgres-bootstrap-password.txt /tmp/secret-stage/secrets/
              cp /deployment/tls/server.crt /deployment/tls/server.key /tmp/secret-stage/tls/
-             cp /remote-access-src/octelium.env /tmp/secret-stage/remote-access/octelium.env
-             if [ -f /remote-access-src/octelium-token.txt ] && [ ! -L /remote-access-src/octelium-token.txt ]; then
-                 cp /remote-access-src/octelium-token.txt /tmp/secret-stage/remote-access/octelium-token.txt
-                 tar -C /tmp/secret-stage --no-recursion -czf /tmp/secrets.tar.gz .env secrets secrets/backup-key.txt secrets/oscar-admin-password.txt secrets/oscar-db-password.txt secrets/postgres-bootstrap-password.txt tls tls/server.crt tls/server.key remote-access remote-access/octelium.env remote-access/octelium-token.txt
-             else
-                 tar -C /tmp/secret-stage --no-recursion -czf /tmp/secrets.tar.gz .env secrets secrets/backup-key.txt secrets/oscar-admin-password.txt secrets/oscar-db-password.txt secrets/postgres-bootstrap-password.txt tls tls/server.crt tls/server.key remote-access remote-access/octelium.env
+             cp /remote-access-src/tunnel.env /tmp/secret-stage/remote-access/tunnel.env
+             set -- .env secrets secrets/backup-key.txt secrets/oscar-admin-password.txt secrets/oscar-db-password.txt secrets/postgres-bootstrap-password.txt tls tls/server.crt tls/server.key remote-access remote-access/tunnel.env
+             if [ -f /remote-access-src/tunnel-auth-key.txt ] && [ ! -L /remote-access-src/tunnel-auth-key.txt ]; then
+                 cp /remote-access-src/tunnel-auth-key.txt /tmp/secret-stage/remote-access/tunnel-auth-key.txt
+                 set -- "$@" remote-access/tunnel-auth-key.txt
              fi
+             if [ -f /remote-access-src/state/node/tailscaled.state ] && [ ! -L /remote-access-src/state/node/tailscaled.state ]; then
+                 cp /remote-access-src/state/node/tailscaled.state /tmp/secret-stage/remote-access/tailscaled.state
+                 set -- "$@" remote-access/tailscaled.state
+             elif [ -f /remote-access-src/state/tailscaled.state ] && [ ! -L /remote-access-src/state/tailscaled.state ]; then
+                 cp /remote-access-src/state/tailscaled.state /tmp/secret-stage/remote-access/tailscaled.state
+                 set -- "$@" remote-access/tailscaled.state
+             fi
+             tar -C /tmp/secret-stage --no-recursion -czf /tmp/secrets.tar.gz "$@"
              rm -rf /tmp/secret-stage
          else
              tar -C /deployment --no-recursion -czf /tmp/secrets.tar.gz .env secrets secrets/backup-key.txt secrets/oscar-admin-password.txt secrets/oscar-db-password.txt secrets/postgres-bootstrap-password.txt tls tls/server.crt tls/server.key
@@ -2577,19 +2584,28 @@ install_prepared_credentials_exact() {
     rm -rf -- "$destination/.env" "$destination/secrets" "$destination/tls"
     mv -- "$stage/.env" "$stage/secrets" "$stage/tls" "$destination/"
     rmdir "$stage"
-    if [[ -d $source/remote-access && -f $source/remote-access/octelium.env ]]; then
+    if [[ -d $source/remote-access && -f $source/remote-access/tunnel.env ]]; then
         local target_ra_dir="$(dirname "$archive_dir")/remote-access"
-        install -d -m 0700 "$target_ra_dir"
-        if [[ -f $source/remote-access/octelium-token.txt ]]; then
-            cp "$source/remote-access/octelium-token.txt" "$target_ra_dir/octelium-token.txt"
-            chown 10002:10002 "$target_ra_dir/octelium-token.txt" 2>/dev/null || chmod 0644 "$target_ra_dir/octelium-token.txt"
-            chmod 0400 "$target_ra_dir/octelium-token.txt" 2>/dev/null || true
+        local target_state_dir="$target_ra_dir/state"
+        install -d -m 0700 "$target_ra_dir" "$target_state_dir"
+        chown 10002:10002 "$target_state_dir" 2>/dev/null || chmod 0777 "$target_state_dir" 2>/dev/null || true
+        if [[ -f $source/remote-access/tunnel-auth-key.txt ]]; then
+            cp "$source/remote-access/tunnel-auth-key.txt" "$target_ra_dir/tunnel-auth-key.txt"
+            chown 10002:10002 "$target_ra_dir/tunnel-auth-key.txt" 2>/dev/null || chmod 0644 "$target_ra_dir/tunnel-auth-key.txt"
+            chmod 0400 "$target_ra_dir/tunnel-auth-key.txt" 2>/dev/null || true
         fi
-        awk -F= -v tok="$target_ra_dir/octelium-token.txt" '
-            $1 == "OCTELIUM_TOKEN_FILE" { print "OCTELIUM_TOKEN_FILE=" tok; next }
+        if [[ -f $source/remote-access/tailscaled.state ]]; then
+            install -d -m 0700 "$target_state_dir/node"
+            cp "$source/remote-access/tailscaled.state" "$target_state_dir/node/tailscaled.state"
+            chown -R 10002:10002 "$target_state_dir" 2>/dev/null || true
+            chmod 0600 "$target_state_dir/node/tailscaled.state" 2>/dev/null || true
+        fi
+        awk -F= -v keyf="$target_ra_dir/tunnel-auth-key.txt" -v sdir="$target_state_dir" '
+            $1 == "TUNNEL_AUTH_KEY_FILE" { print "TUNNEL_AUTH_KEY_FILE=" keyf; next }
+            $1 == "TUNNEL_STATE_DIR" { print "TUNNEL_STATE_DIR=" sdir; next }
             { print }
-        ' "$source/remote-access/octelium.env" >"$target_ra_dir/octelium.env"
-        chmod 0600 "$target_ra_dir/octelium.env"
+        ' "$source/remote-access/tunnel.env" >"$target_ra_dir/tunnel.env"
+        chmod 0600 "$target_ra_dir/tunnel.env"
     fi
 }
 

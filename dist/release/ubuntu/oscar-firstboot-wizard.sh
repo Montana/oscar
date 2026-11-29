@@ -568,9 +568,12 @@ apply_bench_isolation_guard() {
 }
 
 disable_restored_tunnel_for_bench() {
-    if [[ -f "$release_dir/.env" ]]; then
-        sed -i -e 's/^OCTELIUM_ENABLED=.*/OCTELIUM_ENABLED=false/' "$release_dir/.env" 2>/dev/null || true
-    fi
+    local ra_env
+    for ra_env in "$release_dir/../oscar-storage/remote-access/tunnel.env" "$storage_root/remote-access/tunnel.env"; do
+        if [[ -n ${ra_env:-} && -f "$ra_env" ]]; then
+            sed -i -e 's/^TUNNEL_ENABLED=.*/TUNNEL_ENABLED=false/' "$ra_env" 2>/dev/null || true
+        fi
+    done
 }
 
 prompt_bench_isolation_if_interactive() {
