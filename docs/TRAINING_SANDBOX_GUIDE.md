@@ -16,8 +16,8 @@ A core requirement of radiation portal operations is that training data, practic
 - **Live Console (`:443`) vs. Practice Sandbox (`:8444`):**
   - Inside **Guided Walkthrough** on `:443` (`READ-ONLY REFRESHER`), reading steps, playing videos, and highlighting controls is 100% read-only; however, clicking actual operational controls on the underlying `:443` page acts on the live site.
   - Inside `:8444` (`TRAINING SANDBOX`), every lane (`DemoLane01` / `DemoLane02`), Rapiscan stream, camera feed, database table, and configuration file is disposable — you can freely inject alarms, test faults, and edit lanes without affecting the live portal.
-- **Automatic 2-Hour Shutdown & Complete Data Wipe (`120 min` Default TTL):**
-  - Once launched, `:8444` **automatically shuts down 120 minutes (2 hours) later** (configurable via `--ttl-minutes` / `-TtlMinutes` on CLI) so practice containers can never consume server memory overnight. Expiration is enforced by two independent layers: the primary OS timer (`oscar-sandbox-expiry.timer` on Ubuntu Server 24.04 / 26.04 LTS; `OSCAR-SandboxExpiry` Scheduled Task with battery and missed-run resilience on Windows 11) plus a deterministic TTL backstop check inside the host bridge poller (`oscar-sandbox-agent` every `30 s` on Ubuntu; `OSCAR-SandboxAgent` every `20 s` on Windows).
+- **Automatic 2-Hour Shutdown, 1-Click `+2h` Extension (8h Max) & Complete Data Wipe (`120 min` Default TTL):**
+  - Once launched, `:8444` **automatically shuts down 120 minutes (2 hours) later** (configurable via `--ttl-minutes` / `-TtlMinutes` on CLI) so practice containers can never consume server memory overnight. Any authenticated trainee (`Viewer`, `Operator`, or `Administrator`) can click **Extend +2h** directly inside the `:8444` Training Coach countdown banner (or from `:443` `Help (?)` / `Guided Walkthrough`, or via `sudo bash oscar.sh sandbox extend --minutes 120` / `.\oscar.bat sandbox extend -Minutes 120`) to add `+2` hours in place without restarting or losing practice progress, bounded to a hard **8-hour (`480 min`)** ceiling from the current time. Expiration is enforced by two independent layers: the primary OS timer (`oscar-sandbox-expiry.timer` on Ubuntu Server 24.04 / 26.04 LTS; `OSCAR-Sandbox-Expiry` Scheduled Task with battery and missed-run resilience on Windows 11) plus a deterministic TTL backstop check inside the host bridge poller (`oscar-sandbox-agent` every `30 s` on Ubuntu; `OSCAR-SandboxAgent` every `20 s` on Windows).
   - Both the `:443` launcher card and the `:8444` top bar / Coach banner display a **live countdown and local shutdown clock time** (for example, `Auto-shutdown in 1h 58m (at 10:59 PM)`).
   - When the timer reaches `0` (or an Administrator clicks **Stop & Flush** / **Reset**), `docker compose down -v --remove-orphans` **permanently erases all `:8444` practice alarms, uploads, users, and lane edits in `< 2 s`** (`"storageMode": "PARQUET_PRIMARY"` with `"enabled": false` — `0` `.parquet` files written, `0` `osg_*` staging partitions, and `0` legacy GIN indexes). **Download your 1-page PDF Training Completion Record before the timer expires** if you want a completion record.
 - **Sign-In Credentials, Remote Zero-Trust Subdomain (`<site>-sandbox.<hub>`) + Let's Encrypt & Shared Passkeys, and Export Watermarks:**
@@ -57,6 +57,9 @@ sudo bash oscar.sh sandbox start --port 8444 --ttl-minutes 120 --track operator
 
 # Check sandbox container status and remaining TTL
 sudo bash oscar.sh sandbox status
+
+# Extend an active sandbox session by +120 minutes in place (capped at 8h from now)
+sudo bash oscar.sh sandbox extend --minutes 120
 
 # Reset all sandbox volumes back to a clean slate in seconds
 sudo bash oscar.sh sandbox reset --track administrator
