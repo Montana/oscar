@@ -1,6 +1,6 @@
-# OSCAR 3.12.2 Identity, Offline Passkeys, SSO & Multi-Node Federation Guide
+# OSCAR 4.0.0 Identity, Offline Passkeys, SSO & Multi-Node Federation Guide
 
-OSCAR 3.12.2 manages operator identities, offline phishing-resistant WebAuthn Passkeys, optional enterprise or self-hosted SSO, and multi-site data federation directly from **Users & Access (`/users`)** and **Servers (`/servers`)** — with zero external internet dependency for local operations.
+OSCAR 4.0.0 manages operator identities, offline phishing-resistant WebAuthn Passkeys, optional enterprise or self-hosted SSO, and multi-site data federation directly from **Users & Access (`/users`)** and **Servers (`/servers`)** — with zero external internet dependency for local operations.
 
 > **Companion References:**
 > - **Video Walkthroughs:** Watch [Module 19 — User Accounts, Roles, Passkeys & Access Management](https://github.com/ORNL/oscar-video-guides/blob/main/videos/19-viewer-users-passkeys-and-access.mp4), [Module 20 — Multi-Node Federation, Vehicle Search & Reports](https://github.com/ORNL/oscar-video-guides/blob/main/videos/20-multi-node-federation-vehicle-search-and-report.mp4), and [Module 21 — Federated SSO, Passkey Onboarding & Revocation](https://github.com/ORNL/oscar-video-guides/blob/main/videos/21-federated-sso-passkey-onboarding-and-revocation.mp4) in [VIDEO_GUIDES.md](VIDEO_GUIDES.md).
@@ -22,7 +22,7 @@ Open **Users & Access (`/users`)** in OSCAR Viewer. Administrators see six tabs:
 
 ### 1.2 Persistent Console Sessions vs. Timed Shift Kiosks
 
-Fresh OSCAR 3.12.2 deployments default to **"Stay Signed In Until Logout"** (`idleTimeoutSeconds = 0`, `absoluteTimeoutSeconds = 0`, `persistSessions = true`, `allowKeepSignedIn = true`, `persistentCookieMaxAgeSeconds = 31536000`) so unattended 24/7 gatehouse wallboards survive browser restarts, host reboots, and `oscar upgrade` without forcing repeated sign-ins.
+Fresh OSCAR 4.0.0 deployments default to **"Stay Signed In Until Logout"** (`idleTimeoutSeconds = 0`, `absoluteTimeoutSeconds = 0`, `persistSessions = true`, `allowKeepSignedIn = true`, `persistentCookieMaxAgeSeconds = 31536000`) so unattended 24/7 gatehouse wallboards survive browser restarts, host reboots, and `oscar upgrade` without forcing repeated sign-ins.
 
 - Only **SHA-256 digests** of active `OSCAR_SESSION` cookies are written to `/var/lib/oscar/.moduledata/oscar-identity.json` (`0600`) — never plaintext session tokens.
 - For **shared shift kiosks** where operators rotate at the same keyboard, open **Users & Access -> Sign-In & SSO Policy** and set explicit timeouts (for example `1800 s` idle / `28800 s` absolute) or disable **Allow Keep Me Signed In**.
@@ -67,6 +67,7 @@ Browsers enforce two strict security requirements before exposing WebAuthn (`nav
      - **Windows (elevated PowerShell):** `certutil -addstore -f Root .\oscar-lan-root-ca.crt`
      - **Ubuntu / Linux:** copy to `/usr/local/share/ca-certificates/oscar-site.crt`, run `sudo update-ca-certificates`, and for Chromium/Chrome NSS trust run `certutil -d "sql:$HOME/.pki/nssdb" -A -t "CT,C,C" -n "OSCAR Site" -i ./oscar-lan-root-ca.crt` (`libnss3-tools`).
      - **macOS:** `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ./oscar-lan-root-ca.crt`
+     - **Android (11–16):** Transfer `oscar-lan-root-ca.crt` (`CA:TRUE`) to **Downloads**, open **Settings -> Security & privacy -> More security & privacy -> Encryption & credentials -> Install a certificate -> CA certificate** (Samsung: **Install from device storage -> CA certificate**), tap **Install anyway**, select `oscar-lan-root-ca.crt`, and restart Chrome.
    - See [Administrator Guide — Enabling Local and LAN WebAuthn Passkeys](../dist/release/DEPLOYMENT.md#enabling-local-and-lan-webauthn-passkeys-multi-node-hostnames-dnshosts--tls-trust) for the complete `openssl` site Root CA command block and zero-data-loss hostname rename steps.
 
 > **Multi-URL Passkey Tip:** Because WebAuthn binds each Passkey to its domain (`rpId`), a Passkey registered on a local LAN URL (`https://portal-north.lan`) signs in across the LAN, while connecting remotely over a Zero-Trust tunnel domain (`https://north-gate.hub.example.org`) simply prompts the user once to click **Add a Passkey or Security Key** on that tunnel URL under the same OSCAR account.

@@ -11,6 +11,7 @@ param(
     [Parameter(Position = 0)]
     [string]$Action = 'help',
     [string]$Version = '',
+    [string]$Channel = '',
     [string]$FromZip = '',
     [string]$Sha256 = '',
     [switch]$Staged,
@@ -37,6 +38,8 @@ for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
     switch ($ExtraArgs[$i].ToLowerInvariant()) {
         '--version' { if ($i + 1 -lt $ExtraArgs.Count) { $Version = [string]$ExtraArgs[++$i] } }
         '-version' { if ($i + 1 -lt $ExtraArgs.Count) { $Version = [string]$ExtraArgs[++$i] } }
+        '--channel' { if ($i + 1 -lt $ExtraArgs.Count) { $Channel = [string]$ExtraArgs[++$i] } }
+        '-channel' { if ($i + 1 -lt $ExtraArgs.Count) { $Channel = [string]$ExtraArgs[++$i] } }
         '--from-zip' { if ($i + 1 -lt $ExtraArgs.Count) { $FromZip = [string]$ExtraArgs[++$i] } }
         '-fromzip' { if ($i + 1 -lt $ExtraArgs.Count) { $FromZip = [string]$ExtraArgs[++$i] } }
         '--sha256' { if ($i + 1 -lt $ExtraArgs.Count) { $Sha256 = [string]$ExtraArgs[++$i] } }
@@ -47,6 +50,11 @@ for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
         '-backupfirst' { $BackupFirst = [switch]::Present }
         '--json' { $Json = [switch]::Present }
         '-json' { $Json = [switch]::Present }
+        default {
+            if ($Action.ToLowerInvariant() -eq 'channel' -and (-not $Channel)) {
+                $Channel = [string]$ExtraArgs[$i]
+            }
+        }
     }
 }
 
@@ -87,31 +95,105 @@ function Get-OscarVersion {
     return $v
 }
 
-function Assert-SemVer311 {
+function Assert-SemVerFormat {
     param([string]$Ver)
     if ($Ver -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$') {
         throw "Invalid release version format: $Ver"
     }
+}
+
+function Assert-SemVer40 {
+    param([string]$Ver)
+    Assert-SemVerFormat $Ver
     $maj = [int]$Matches[1]
-    $min = [int]$Matches[2]
-    if ($maj -lt 3 -or ($maj -eq 3 -and $min -lt 11)) {
-        throw "In-place system update requires OSCAR 3.11.0 or newer (received $Ver)."
+    if ($maj -lt 4) {
+        throw "In-place system update requires OSCAR 4.0.0 or newer (received $Ver)."
     }
+}
+
+function Resolve-ReleaseChannel {
+    param([string]$Raw = '')
+    switch ($Raw.Trim().ToLowerInvariant()) {
+        'dev' { return 'dev' }
+        'prerelease' { return 'dev' }
+        'pre-release' { return 'dev' }
+        'development' { return 'dev' }
+        default { return 'stable' }
+    }
+}
+
+function Assert-ChannelArg {
+    param([string]$Raw)
+    $norm = $Raw.Trim().ToLowerInvariant()
+    if ($norm -ne 'stable' -and $norm -ne 'dev') {
+        throw "Unsupported release channel: $Raw (expected stable or dev)."
+    }
+    return $norm
+}
+
+function Get-PersistedReleaseChannel {
+    try {
+        $raw = Invoke-UpdateControlSh 'cat /var/lib/oscar/.moduledata/update-control/channel.json 2>/dev/null || true'
+        if (-not [string]::IsNullOrWhiteSpace($raw)) {
+            $parsed = $raw | ConvertFrom-Json
+            if ($null -ne $parsed -and $parsed.channel) {
+                return (Resolve-ReleaseChannel ([string]$parsed.channel))
+            }
+        }
+    } catch {}
+    if ($env:OSCAR_UPDATE_CHANNEL) {
+        return (Resolve-ReleaseChannel $env:OSCAR_UPDATE_CHANNEL)
+    }
+    return 'stable'
+}
+
+function Set-PersistedReleaseChannel {
+    param([string]$Requested)
+    $ch = Assert-ChannelArg $Requested
+    $payload = [ordered]@{
+        channel = $ch
+        updatedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        updatedBy = 'cli'
+    }
+    $jsonText = ($payload | ConvertTo-Json -Compress) + "`n"
+    [void](Invoke-UpdateControlSh 'mkdir -p /var/lib/oscar/.moduledata/update-control/staged && cat > /var/lib/oscar/.moduledata/update-control/channel.json.tmp && mv -f /var/lib/oscar/.moduledata/update-control/channel.json.tmp /var/lib/oscar/.moduledata/update-control/channel.json' $jsonText)
+    return $ch
 }
 
 function Test-SemVerGreater {
     param([string]$A, [string]$B)
-    $cleanA = ($A -split '-')[0]
-    $cleanB = ($B -split '-')[0]
-    $pa = $cleanA -split '\.'
-    $pb = $cleanB -split '\.'
+    $idxA = $A.IndexOf('-')
+    $idxB = $B.IndexOf('-')
+    $coreA = if ($idxA -ge 0) { $A.Substring(0, $idxA) } else { $A }
+    $coreB = if ($idxB -ge 0) { $B.Substring(0, $idxB) } else { $B }
+    $preA = if ($idxA -ge 0) { $A.Substring($idxA + 1) } else { '' }
+    $preB = if ($idxB -ge 0) { $B.Substring($idxB + 1) } else { '' }
+    $pa = $coreA -split '\.'
+    $pb = $coreB -split '\.'
     for ($k = 0; $k -lt 3; $k++) {
         $va = if ($k -lt $pa.Count) { [int]$pa[$k] } else { 0 }
         $vb = if ($k -lt $pb.Count) { [int]$pb[$k] } else { 0 }
         if ($va -gt $vb) { return $true }
         if ($va -lt $vb) { return $false }
     }
-    return $false
+    if (-not $preA -and -not $preB) { return $false }
+    if (-not $preA -and $preB) { return $true }
+    if ($preA -and -not $preB) { return $false }
+    $ida = $preA -split '\.'
+    $idb = $preB -split '\.'
+    $len = [Math]::Min($ida.Count, $idb.Count)
+    for ($k = 0; $k -lt $len; $k++) {
+        if ($ida[$k] -ceq $idb[$k]) { continue }
+        $numA = $ida[$k] -match '^\d+$'
+        $numB = $idb[$k] -match '^\d+$'
+        if ($numA -and $numB) {
+            return ([long]$ida[$k] -gt [long]$idb[$k])
+        }
+        if ($numA) { return $false }
+        if ($numB) { return $true }
+        return ([string]::CompareOrdinal($ida[$k], $idb[$k]) -gt 0)
+    }
+    return ($ida.Count -gt $idb.Count)
 }
 
 function Get-AvailableDiskGib {
@@ -237,14 +319,17 @@ function Write-BridgeStatusJson {
 }
 
 function Get-LatestGitHubRelease {
+    param([string]$TargetChannel = '')
     Assert-AllowedGitHubOrigin
+    $chan = if ($TargetChannel) { Resolve-ReleaseChannel $TargetChannel } else { Get-PersistedReleaseChannel }
+    $stableVer = ''
     $discoveredVer = ''
 
     try {
         $req = [System.Net.HttpWebRequest]::Create("$GitHubBase/releases/latest")
         $req.Method = 'GET'
         $req.AllowAutoRedirect = $false
-        $req.UserAgent = 'OSCAR-SystemUpdater/3.11'
+        $req.UserAgent = 'OSCAR-SystemUpdater/4.0'
         $req.Timeout = 10000
         try {
             $resp = [System.Net.HttpWebResponse]$req.GetResponse()
@@ -255,27 +340,47 @@ function Get-LatestGitHubRelease {
             $loc = [string]$resp.Headers['Location']
             $resp.Close()
             if ($loc -match '/releases/tag/v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)(?:[/?#]|$)') {
-                $discoveredVer = $Matches[1]
+                $stableVer = $Matches[1]
             }
         }
     } catch {}
 
-    if (-not $discoveredVer) {
-        $atomResp = Invoke-WebRequest -UseBasicParsing -Uri "$GitHubBase/releases.atom" -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/3.11' } -TimeoutSec 15
-        if ($atomResp.Content -match '/releases/tag/v([0-9]+\.[0-9]+\.[0-9]+)["/?<]') {
-            $discoveredVer = $Matches[1]
+    if ($chan -eq 'dev') {
+        $best = ''
+        try {
+            $atomResp = Invoke-WebRequest -UseBasicParsing -Uri "$GitHubBase/releases.atom" -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/4.0' } -TimeoutSec 15
+            $matchesAll = [regex]::Matches([string]$atomResp.Content, '/releases/tag/v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)["/?<]')
+            foreach ($m in $matchesAll) {
+                $cand = $m.Groups[1].Value
+                if (-not $best -or (Test-SemVerGreater -A $cand -B $best)) {
+                    $best = $cand
+                }
+            }
+        } catch {}
+        if ($best -and ((-not $stableVer) -or (-not (Test-SemVerGreater -A $stableVer -B $best)))) {
+            $discoveredVer = $best
+        } elseif ($stableVer) {
+            $discoveredVer = $stableVer
+        }
+    } else {
+        $discoveredVer = $stableVer
+        if (-not $discoveredVer) {
+            $atomResp = Invoke-WebRequest -UseBasicParsing -Uri "$GitHubBase/releases.atom" -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/4.0' } -TimeoutSec 15
+            if ($atomResp.Content -match '/releases/tag/v([0-9]+\.[0-9]+\.[0-9]+)["/?<]') {
+                $discoveredVer = $Matches[1]
+            }
         }
     }
 
     if (-not $discoveredVer) {
         throw "Unable to reach GitHub Releases at $GitHubBase (host may be offline; use -FromZip or GUI Offline Bundle Upload)."
     }
-    Assert-SemVer311 $discoveredVer
+    Assert-SemVerFormat $discoveredVer
 
     $dlUrl = "$GitHubBase/releases/download/v$discoveredVer/oscar-$discoveredVer.zip"
     $expectedSha = ''
     try {
-        $shaResp = Invoke-WebRequest -UseBasicParsing -Uri "$dlUrl.sha256" -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/3.11' } -TimeoutSec 15
+        $shaResp = Invoke-WebRequest -UseBasicParsing -Uri "$dlUrl.sha256" -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/4.0' } -TimeoutSec 15
         $shaText = if ($shaResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($shaResp.Content) } else { [string]$shaResp.Content }
         if ($shaText -match '\b([0-9a-fA-F]{64})\b') {
             $expectedSha = $Matches[1].ToLowerInvariant()
@@ -284,6 +389,8 @@ function Get-LatestGitHubRelease {
 
     return @{
         Version = $discoveredVer
+        Channel = $chan
+        IsPrerelease = $discoveredVer.Contains('-')
         DownloadUrl = $dlUrl
         ExpectedSha256 = $expectedSha
     }
@@ -323,7 +430,7 @@ function Copy-DeploymentStateToTarget {
             Copy-Item -Path (Join-Path $s '*') -Destination $d -Force -ErrorAction SilentlyContinue
         }
     }
-    foreach ($receipt in @('.oscar-init-state', '.oscar-volume-adoption')) {
+    foreach ($receipt in @('.oscar-init-state')) {
         $rPath = Join-Path $SrcDir $receipt
         if (Test-Path -LiteralPath $rPath) {
             Copy-Item -LiteralPath $rPath -Destination (Join-Path $DstDir $receipt) -Force
@@ -354,7 +461,8 @@ function Invoke-SystemUpgrade {
         [string]$ExpectedSha = '',
         [bool]$CreateBackupFirst = $false,
         [string]$ReqId = 'cli',
-        [string]$JobAction = 'upgrade'
+        [string]$JobAction = 'upgrade',
+        [string]$TargetChannel = ''
     )
     Assert-Administrator
     if (-not (Test-Path -LiteralPath (Join-Path $ScriptRoot '.env'))) {
@@ -373,17 +481,16 @@ function Invoke-SystemUpgrade {
             Write-BridgeStatusJson -State 'RUNNING' -Stage 'CHECKING' -Pct 10 -TargetVer $TargetVer -ReqId $ReqId -JobAction $JobAction -Message 'Checking GitHub Releases (no login required)...'
             Assert-AllowedGitHubOrigin
             if (-not $TargetVer) {
-                $rel = Get-LatestGitHubRelease
+                $rel = Get-LatestGitHubRelease -TargetChannel $TargetChannel
                 $TargetVer = $rel.Version
                 if (-not $ExpectedSha) { $ExpectedSha = $rel.ExpectedSha256 }
-            } else {
-                Assert-SemVer311 $TargetVer
-                if (-not $ExpectedSha) {
-                    $shaUrl = "$GitHubBase/releases/download/v$TargetVer/oscar-$TargetVer.zip.sha256"
-                    $shaResp = Invoke-WebRequest -UseBasicParsing -Uri $shaUrl -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/3.11' } -TimeoutSec 15
-                    $shaTxt = if ($shaResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($shaResp.Content) } else { [string]$shaResp.Content }
-                    if ($shaTxt -match '\b([0-9a-fA-F]{64})\b') { $ExpectedSha = $Matches[1].ToLowerInvariant() }
-                }
+            }
+            Assert-SemVer40 $TargetVer
+            if (-not $ExpectedSha) {
+                $shaUrl = "$GitHubBase/releases/download/v$TargetVer/oscar-$TargetVer.zip.sha256"
+                $shaResp = Invoke-WebRequest -UseBasicParsing -Uri $shaUrl -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/4.0' } -TimeoutSec 15
+                $shaTxt = if ($shaResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($shaResp.Content) } else { [string]$shaResp.Content }
+                if ($shaTxt -match '\b([0-9a-fA-F]{64})\b') { $ExpectedSha = $Matches[1].ToLowerInvariant() }
             }
             if (-not $ExpectedSha) {
                 throw "Could not retrieve SHA-256 checksum for oscar-$TargetVer.zip."
@@ -391,11 +498,11 @@ function Invoke-SystemUpgrade {
         } else {
             if (-not (Test-Path -LiteralPath $ZipSource)) { throw "Bundle zip file not found: $ZipSource" }
             if (-not $TargetVer) {
-                if ([System.IO.Path]::GetFileName($ZipSource) -match '^oscar-(\d+\.\d+\.\d+)') {
+                if ([System.IO.Path]::GetFileName($ZipSource) -match '^oscar-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)') {
                     $TargetVer = $Matches[1]
                 }
             }
-            Assert-SemVer311 $TargetVer
+            Assert-SemVer40 $TargetVer
         }
 
         if ($CreateBackupFirst) {
@@ -418,10 +525,10 @@ function Invoke-SystemUpgrade {
             Write-BridgeStatusJson -State 'RUNNING' -Stage 'DOWNLOADING' -Pct 38 -TargetVer $TargetVer -ReqId $ReqId -JobAction $JobAction -Message "Downloading oscar-$TargetVer.zip from GitHub Releases..."
             $curlExe = Join-Path $env:SystemRoot 'System32\curl.exe'
             if (Test-Path -LiteralPath $curlExe) {
-                & $curlExe -fL --retry 2 --connect-timeout 15 -A 'OSCAR-SystemUpdater/3.11' -o $dlDest $dlUrl
+                & $curlExe -fL --retry 2 --connect-timeout 15 -A 'OSCAR-SystemUpdater/4.0' -o $dlDest $dlUrl
                 if ($LASTEXITCODE -ne 0) { throw "Download failed for $dlUrl" }
             } else {
-                Invoke-WebRequest -UseBasicParsing -Uri $dlUrl -OutFile $dlDest -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/3.11' }
+                Invoke-WebRequest -UseBasicParsing -Uri $dlUrl -OutFile $dlDest -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/4.0' }
             }
             $ZipSource = $dlDest
         }
@@ -586,11 +693,14 @@ function Invoke-PollBridge {
 switch ($Action.ToLowerInvariant()) {
     'check' {
         $cur = Get-OscarVersion
-        $rel = Get-LatestGitHubRelease
+        $reqChan = if ($Channel) { Assert-ChannelArg $Channel } else { Get-PersistedReleaseChannel }
+        $rel = Get-LatestGitHubRelease -TargetChannel $reqChan
         $avail = Test-SemVerGreater -A $rel.Version -B $cur
         if ($Json) {
             $out = [ordered]@{
                 currentVersion = $cur
+                channel = $rel.Channel
+                isPrerelease = $rel.IsPrerelease
                 latestVersion = $rel.Version
                 updateAvailable = $avail
                 requiresGitHubLogin = $false
@@ -600,11 +710,13 @@ switch ($Action.ToLowerInvariant()) {
             Write-Output ($out | ConvertTo-Json -Compress)
         } else {
             Write-Host "Current installed version: $cur"
+            Write-Host "Release channel:           $($rel.Channel)"
             Write-Host "Latest GitHub release:     $($rel.Version) (zero GitHub login required)"
             if ($rel.ExpectedSha256) { Write-Host "Expected SHA-256:          $($rel.ExpectedSha256)" }
             if ($avail) {
                 Write-Host "Status:                    UPDATE AVAILABLE ($cur -> $($rel.Version))" -ForegroundColor Yellow
-                Write-Host 'Apply upgrade:             .\oscar.bat update apply'
+                $chanSuffix = if ($rel.Channel -eq 'dev') { ' --channel dev' } else { '' }
+                Write-Host "Apply upgrade:             .\oscar.bat update apply$chanSuffix"
             } else {
                 Write-Host 'Status:                    UP TO DATE' -ForegroundColor Green
             }
@@ -612,20 +724,33 @@ switch ($Action.ToLowerInvariant()) {
     }
     'apply' {
         $zipPath = $FromZip
+        $reqChan = if ($Channel) { Assert-ChannelArg $Channel } else { '' }
         if ($Staged -and (-not $zipPath)) {
             throw 'Use GUI Apply on staged bundles or specify -FromZip <path-to-oscar.zip>.'
         }
-        Invoke-SystemUpgrade -TargetVer $Version -ZipSource $zipPath -ExpectedSha $Sha256 -CreateBackupFirst ([bool]$BackupFirst) -ReqId "cli-$([int][double]::Parse((Get-Date -UFormat %s)))" -JobAction 'cli-upgrade'
+        Invoke-SystemUpgrade -TargetVer $Version -ZipSource $zipPath -ExpectedSha $Sha256 -CreateBackupFirst ([bool]$BackupFirst) -ReqId "cli-$([int][double]::Parse((Get-Date -UFormat %s)))" -JobAction 'cli-upgrade' -TargetChannel $reqChan
     }
     'upgrade' {
-        Invoke-SystemUpgrade -TargetVer $Version -ZipSource $FromZip -ExpectedSha $Sha256 -CreateBackupFirst ([bool]$BackupFirst) -ReqId 'cli' -JobAction 'cli-upgrade'
+        $reqChan = if ($Channel) { Assert-ChannelArg $Channel } else { '' }
+        Invoke-SystemUpgrade -TargetVer $Version -ZipSource $FromZip -ExpectedSha $Sha256 -CreateBackupFirst ([bool]$BackupFirst) -ReqId 'cli' -JobAction 'cli-upgrade' -TargetChannel $reqChan
+    }
+    'channel' {
+        if (-not $Channel) {
+            Write-Output (Get-PersistedReleaseChannel)
+        } else {
+            Assert-Administrator
+            $saved = Set-PersistedReleaseChannel -Requested $Channel
+            Write-Host "OSCAR release channel set to: $saved" -ForegroundColor Green
+        }
     }
     'status' {
         $cur = Get-OscarVersion
         $active = Test-BridgeAgentActive
+        $ch = Get-PersistedReleaseChannel
         if ($Json) {
             $out = [ordered]@{
                 currentVersion = $cur
+                releaseChannel = $ch
                 agentActive = $active
                 releaseDir = $ScriptRoot
                 availableDiskGib = (Get-AvailableDiskGib)
@@ -634,6 +759,7 @@ switch ($Action.ToLowerInvariant()) {
         } else {
             Write-Host 'OSCAR System Update Status'
             Write-Host "  Installed Version: $cur"
+            Write-Host "  Release Channel:   $ch"
             Write-Host "  Release Directory: $ScriptRoot"
             Write-Host ("  GUI Update Agent:  " + $(if ($active) { 'ACTIVE' } else { 'DISABLED' }))
             Write-Host "  Free Disk Space:   $(Get-AvailableDiskGib) GiB"
@@ -650,8 +776,9 @@ switch ($Action.ToLowerInvariant()) {
     }
     default {
         Write-Host 'Usage:'
-        Write-Host '  .\oscar.bat update check [-Json]'
-        Write-Host '  .\oscar.bat update apply [-Version X.Y.Z] [-FromZip FILE] [-Sha256 HEX] [-BackupFirst]'
+        Write-Host '  .\oscar.bat update check [--channel stable|dev] [-Json]'
+        Write-Host '  .\oscar.bat update apply [--channel stable|dev] [-Version X.Y.Z] [-FromZip FILE] [-Sha256 HEX] [-BackupFirst]'
+        Write-Host '  .\oscar.bat update channel [stable|dev]'
         Write-Host '  .\oscar.bat update status [-Json]'
         Write-Host '  .\oscar.bat update enable-ui-bridge | disable-ui-bridge'
     }

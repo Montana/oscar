@@ -92,7 +92,7 @@ const expected = [
     'ubuntu/autoinstall/user-data.yaml', 'ubuntu/autoinstall/meta-data',
     'ubuntu/netplan/01-single-nic-static.yaml.example',
     'ubuntu/netplan/02-dual-nic-operator-and-sensor-vlan.yaml.example',
-    'postgis/archive-wal.sh', 'postgis/merge-wal-restore.sh', 'postgis/prepare-restore.sh',
+    'postgis/archive-wal.sh', 'postgis/merge-wal-restore.sh', 'postgis/prepare-restore.sh', 'postgis/upgrade-pg-cluster.sh',
     'docker/oscar/Dockerfile', 'docker/oscar/entrypoint.sh',
     'docker/oscar/archive-object-helper.sh',
     'docker/oscar/atomic-publish.c',
@@ -175,6 +175,11 @@ for (const staleWalSetting of ['archive_mode=on', 'archive_command=', 'archive_t
         fail(`the PostgreSQL service still contains retired external-WAL setting ${staleWalSetting}`);
     }
 }
+if (!postgresService.includes('postgres_data:/var/lib/postgresql') ||
+    postgresService.includes('postgres_data:/var/lib/postgresql/data') ||
+    postgresService.includes('/var/lib/postgresql:rw,noexec,nosuid,nodev')) {
+    fail('the PostgreSQL service must mount postgres_data directly at /var/lib/postgresql without pre-4.0 flat PGDATA or tmpfs masks');
+}
 
 const oscarService = compose.match(/^  oscar:\r?\n[\s\S]*?(?=^  postgres:)/m)?.[0];
 const nativeTmpfs = '/run/oscar-native:rw,exec,nosuid,nodev,size=256m,mode=0700,uid=10001,gid=10001';
@@ -252,11 +257,12 @@ if (offline) {
             'gammaCounts', 'gammaThreshold', 'neutronCounts', 'setupGamma', 'setupNeutron',
             'speed', 'backgroundReport', 'foregroundReport', 'status',
             'emlContextual', 'emlScanContextual', 'emlAnalysis',
-            'dailyFile', 'connectionStatus', 'occupancyStatus', 'tamper',
+            'connectionStatus', 'occupancyStatus', 'tamper',
             'occupancy', 'adjudication', 'report', 'siteStatistics', 'nationalSummary',
             'vehicleOcr', 'location', 'alarm',
             'KromekDetectorRadiometricsV1Report', 'KromekSerialRadiometricStatusReport',
         ];
+        const expectedLiveOnlyOutputs = ['dailyFile'];
         const videoRetentionConfig = oscarServiceConfig?.videoRetentionConfig;
         const dailyJournalConfig = modules.find(module =>
             module?.objClass === 'com.botts.impl.service.dailyfile.DailyFileJournalServiceConfig');
@@ -335,7 +341,10 @@ if (offline) {
             fail('the standard daily journal must retain sealed sources for 30 days and use exact replay without requiring managed backup');
         }
         if (JSON.stringify(archiveConfig?.outputNames) !== JSON.stringify(expectedArchiveOutputs)) {
-            fail('the standard cold tier must remain limited to the twenty-six approved immutable output names');
+            fail('the standard cold tier must remain limited to the twenty-five approved immutable output names');
+        }
+        if (JSON.stringify(archiveConfig?.liveOnlyOutputNames) !== JSON.stringify(expectedLiveOnlyOutputs)) {
+            fail('the standard profile must configure liveOnlyOutputNames=[\"dailyFile\"]');
         }
     }
 }
@@ -413,10 +422,14 @@ const staleDocumentation = [
     [/secondary[- ]drive|absolute-secondary-drive-path/i, 'retired mandatory-secondary-drive backup wording'],
     [/archive hot retention \| 30 days|older than 30 days|after the 30-day cutoff/i, 'retired thirty-day cold-tier default'],
 ];
+const retiredPre40Instructions = /--adopt-legacy-volumes|-AdoptLegacyVolumes|--adopt-legacy-storage-roots|-AdoptLegacyStorageRoots|\.oscar-volume-adoption|\bbackup-prune\b/;
 for (const relative of markdownFiles) {
     const source = fs.readFileSync(path.join(root, relative), 'utf8');
     for (const [pattern, description] of staleDocumentation) {
         if (pattern.test(source)) fail(`${relative} contains ${description}`);
+    }
+    if (!relative.endsWith('/changelog.md') && relative !== 'changelog.md' && retiredPre40Instructions.test(source)) {
+        fail(`${relative} contains retired pre-4.0 legacy adoption or backup-prune instructions`);
     }
 }
 

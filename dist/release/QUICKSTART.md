@@ -1,18 +1,18 @@
 # OSCAR Quick Start
 
-OSCAR 3.12.2 deployment and storage operation are supported only on Windows 11 x86-64 with Docker
-Desktop/WSL 2 and Ubuntu Server 24.04 x86-64 with Docker Engine/Compose. macOS is limited to source
+OSCAR 4.0.0 deployment and storage operation are supported only on Windows 11 x86-64 with Docker
+Desktop/WSL 2 and Ubuntu Server 24.04 LTS or 26.04 LTS x86-64 with Docker Engine/Compose. macOS is limited to source
 inspection and non-deployment development; initialization, start, restart, upgrade, and storage
 operations fail closed there. Before sizing a host or configuring camera H.264 resolution, frame
 rate, and keyframe intervals for `1–50` RPMs and `2–100` cameras (or optional per-lane OCR and
 federation hub VMs), review *Recommended hardware and capacity sizing* in
 [`DEPLOYMENT.md`](DEPLOYMENT.md#recommended-hardware-and-capacity-sizing).
 
-> **Companion Video Guide:** Watch [Module 01 — Initialize OSCAR Deployment, Admin Credentials & TLS (`01-deployment-init-and-credentials.mp4`)](https://github.com/ORNL/oscar-video-guides/blob/main/videos/01-deployment-init-and-credentials.mp4) ([WebVTT captions](https://github.com/ORNL/oscar-video-guides/blob/main/captions/01-deployment-init-and-credentials.vtt)), or browse all 29 captioned workflow guides (`en`, `es`, `fr`, `el`) in [`docs/VIDEO_GUIDES.md`](https://github.com/ORNL/oscar/blob/main/docs/VIDEO_GUIDES.md).
+> **Companion Video Guide:** Watch [Module 01 — Initialize OSCAR Deployment, Admin Credentials & TLS (`01-deployment-init-and-credentials.mp4`)](https://github.com/ORNL/oscar-video-guides/blob/main/videos/01-deployment-init-and-credentials.mp4) ([WebVTT captions](https://github.com/ORNL/oscar-video-guides/blob/main/captions/01-deployment-init-and-credentials.vtt)), or browse all 33 captioned workflow guides (`en`, `es`, `fr`, `el`) in [`docs/VIDEO_GUIDES.md`](https://github.com/ORNL/oscar/blob/main/docs/VIDEO_GUIDES.md).
 >
 > **Try Everything Safely First (`oscar-sandbox`):** After `oscar init`, click **Guided Walkthrough** (*graduation-cap icon* in the top bar) or **Help (`?`)** (*circled question-mark icon*) to highlight console icons or launch the isolated **Hands-On Training Sandbox & Guided Academy** on `:8444` (`sudo bash oscar.sh sandbox start` on Ubuntu; `.\oscar.bat sandbox start` on Windows) to practice lane setup, live Rapiscan/camera monitoring, OCR, WCO UFF X-ray review, and alarm adjudication with zero writes to operational PostgreSQL or Parquet archives, then wipe 100% of practice data with `sandbox stop`. See [`TRAINING_SANDBOX_GUIDE.md`](../../docs/TRAINING_SANDBOX_GUIDE.md).
 >
-> **Side-by-Side Central Alarm Station (CAS) Rapiscan RPM Installations (`oscar-rpm-proxy`):** When installing OSCAR alongside an existing CAS across `1–50+` Rapiscan RPMs that accept only one TCP connection on `:1600`, run `sudo bash oscar.sh rpm-proxy configure --from-csv <lanes.csv> --start` (Ubuntu 24.04 recommended for `10–50` lanes or Virtual-IP `:1600` mode; `.\oscar.bat rpm-proxy` supported for small Port-Mapped sites) for real-time dual fan-out with `<= 4.0 s` disconnect detection. See [`RPM_EDGE_PROXY_GUIDE.md`](../../docs/RPM_EDGE_PROXY_GUIDE.md).
+> **Side-by-Side Central Alarm Station (CAS) Rapiscan RPM Installations (`oscar-rpm-proxy`):** When installing OSCAR alongside an existing CAS across `1–50+` Rapiscan RPMs that accept only one TCP connection on `:1600`, run `sudo bash oscar.sh rpm-proxy configure --from-csv <lanes.csv> --start` (Ubuntu 24.04/26.04 LTS recommended for `10–50` lanes or Virtual-IP `:1600` mode; `.\oscar.bat rpm-proxy` supported for small Port-Mapped sites) for real-time dual fan-out with `<= 4.0 s` disconnect detection. See [`RPM_EDGE_PROXY_GUIDE.md`](../../docs/RPM_EDGE_PROXY_GUIDE.md).
 
 ## Windows 11
 
@@ -42,7 +42,7 @@ federation hub VMs), review *Recommended hardware and capacity sizing* in
    hash on first boot, `init` automatically scrubs the plaintext secret from `secrets/oscar-admin-password.txt`
    (replacing it with a non-empty `# CONSUMED_AT_INIT` marker unless `OSCAR_KEEP_BOOTSTRAP_SECRET=true` is set).
 7. Open the URL printed by setup, normally `https://oscar.local/` (for the OSCAR Viewer and **Users & Access** at `/users`) or `https://oscar.local/sensorhub/admin`. Sessions with **Keep me signed in until I log out** enabled stay signed in across browser restarts, server reboots, and `oscar upgrade` until explicit **Log Out** or administrator revocation; open **Users & Access (`/users`)** in OSCAR Viewer to add individual `Administrator`, `Operator`, or read-only `Viewer` accounts, bulk-enroll a CSV/Excel user list (`Bulk Enroll`) to generate ready-to-send startup text messages and 1-tap Passkey/Password setup QR codes (`/login/enroll?token=oscar_inv_...`, plus readable fallback codes for phone-free facilities), enroll offline WebAuthn / FIDO2 Passkeys or YubiKeys (changing your local OSCAR password is completely independent of any Octelium Zero-Trust tunnel password), or mint scoped Federation Service Tokens (`oscar_fed_...`) and click **Open Servers Page (Federation Token Mode)** (`/servers?auth=bearer`) on the monitoring/HQ viewer to connect remote nodes.
-   - **What LAN & local workstations need for Passkeys:** While PBKDF2 password sign-in works on both domain names and raw LAN IPs, browsers require **(a)** a domain name (such as `https://oscar.local`, or distinct per-node names like `https://oscar.ubuntu` and `https://oscar.win` when running multiple OSCAR servers on the same LAN) mapped in site router Local DNS or client `hosts` files, and **(b)** a trusted HTTPS certificate without bypassed certificate warnings (`certutil -addstore -f Root .\server.crt` on Windows, `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain server.crt` with an `<= 825`-day leaf/CA certificate on macOS, or `update-ca-certificates` + Chrome NSS `certutil -d sql:$HOME/.pki/nssdb` on Linux). If a Passkey-only installation is later moved to a new domain and no administrator remembers a local fallback password, run `sudo bash oscar.sh reset-admin-password` (Ubuntu) or `.\oscar.bat reset-admin-password` (Windows Administrator) on the host to set a local recovery password with zero downtime, sign in once, and enroll a new Passkey for the new domain (see `DEPLOYMENT.md` for bare-metal LUKS2, `sudo`, and SSH hardening).
+   - **What LAN & local workstations need for Passkeys:** While PBKDF2 password sign-in works on both domain names and raw LAN IPs, browsers require **(a)** a domain name (such as `https://oscar.local`, or distinct per-node names like `https://gate-north.site.internal` and `https://gate-south.site.internal` when running multiple OSCAR servers on the same LAN) mapped in site router Local DNS or client `hosts` files, and **(b)** a trusted HTTPS certificate without bypassed certificate warnings (`certutil -addstore -f Root .\server.crt` on Windows, `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain server.crt` with an `<= 825`-day leaf/CA certificate on macOS, or `update-ca-certificates` + Chrome NSS `certutil -d sql:$HOME/.pki/nssdb` on Linux). If a Passkey-only installation is later moved to a new domain and no administrator remembers a local fallback password, run `sudo bash oscar.sh reset-admin-password` (Ubuntu) or `.\oscar.bat reset-admin-password` (Windows Administrator) on the host to set a local recovery password with zero downtime, sign in once, and enroll a new Passkey for the new domain (see `DEPLOYMENT.md` for bare-metal LUKS2, `sudo`, and SSH hardening).
    - **Optional self-hosted multi-site remote access & centralized SSO (`ORNL/oscar-federation-hub`):** If you want outbound-only HTTPS remote access across firewalled sites plus one place to add or remove users across all federated OSCAR portals (while keeping local offline Passkeys/passwords active on each site), deploy [`ORNL/oscar-federation-hub`](https://github.com/ORNL/oscar-federation-hub) on a central Linux VM (`./oscar-hub.sh init --domain hub.example.org --with-authentik`), register each OSCAR site (`./oscar-hub.sh add-site north-gate --with-trusted-headers`), attach the site's outbound connector (`sudo bash oscar-remote-access.sh configure --domain hub.example.org --service north-gate --token-file north-gate.token` on Ubuntu or `.\oscar-remote-access.ps1 configure` on Windows), and paste the printed OIDC / Trusted Tunnel values into **Users & Access -> Sign-In & SSO Policy**. See `DEPLOYMENT.md` (*Turnkey self-hosted federated remote access & SSO*) for the step-by-step walkthrough.
 
 Setup creates deployment-specific database credentials, defaults `OSCAR_BACKUP_MODE` to `disabled`,
@@ -78,12 +78,12 @@ startup is registered for future reboots, and run `oscar.bat init` again. Docker
 review and acceptance are administrator actions; OSCAR never accepts that agreement on the
 organization's behalf.
 
-## Ubuntu Server 24.04
+## Ubuntu Server 24.04 & 26.04 LTS
 
 For step-by-step instructions tailored to users unfamiliar with Ubuntu or OSCAR—including bootable USB links, **off-site hotel-room Wi-Fi/DHCP staging with 1-command static-IP on-site cutover**, **bare-metal air-gapped USB setup with zero internet and zero DHCP**, declarative `autoinstall`/Netplan/Ansible YAML files, and **discovering unknown camera/RPM IP addresses**—read [`UBUNTU_FIELD_SETUP_GUIDE.md`](../../docs/UBUNTU_FIELD_SETUP_GUIDE.md).
 
-1. Choose `oscar-3.12.2-ubuntu-x86_64-offline-full.zip` for air-gapped sites without internet (or slow hotel Wi-Fi), or `oscar-3.12.2.zip` when installing over fast internet.
-2. Prepare the Ubuntu 24.04 host (installs official Docker Engine + Compose v2 from bundled `.deb`s or APT, expands Ubuntu's default `100 GiB` LVM root volume if `--expand-lvm` is passed, masks sleep/suspend, disables automatic unattended-upgrade reboots, bounds offline boot-wait timeouts, and tunes socket buffers):
+1. Choose `oscar-4.0.0-ubuntu-x86_64-offline-full.zip` for air-gapped sites without internet (or slow hotel Wi-Fi), or `oscar-4.0.0.zip` when installing over fast internet.
+2. Prepare the Ubuntu 24.04 or 26.04 LTS host (installs official Docker Engine + Compose v2 from bundled `.deb`s or APT, expands Ubuntu's default `100 GiB` LVM root volume if `--expand-lvm` is passed, masks sleep/suspend, disables automatic unattended-upgrade reboots, bounds offline boot-wait timeouts, and tunes socket buffers):
 
 ```sh
 sudo bash verify-bundle.sh   # when using ubuntu-x86_64-offline-full
@@ -119,18 +119,19 @@ Every page and global tool in OSCAR Viewer pairs its text title with a consisten
 | Page / Tool | Route | Visual Icon Symbol | Purpose |
 | :--- | :--- | :--- | :--- |
 | **Dashboard** | `/` | **Four-tile grid icon** | Live priority alarm queue, compact per-lane health cards, site map & quick adjudication |
+| **Custom Dashboards** | `/dashboards` | **Customizable layout icon** | Opt-in multi-widget wallboards (`<= 4` live videos, `<= 6` live charts) with JSON import/export |
 | **Events** | `/event-log` | **Warning-triangle (`!`) icon** | Full-database historical event search, CQL filters, Saved Queries & UpSet analytics |
 | **Status of Health** | `/health` | **Heart-pulse monitor icon** | Per-lane RPM/camera online status, gamma/neutron faults, tamper (`TT`/`TC`), and extended occupancy |
-| **Site Map** | `/map` | **Map-pin icon** | Georeferenced portal lane markers (online vector tiles or offline `.pmtiles` basemaps) |
+| **Site Map** | `/map` | **Map-pin icon** | Georeferenced portal lane markers, roving mobile detector trails & offline `.pmtiles` basemaps |
 | **National Summary** | `/national-view` | **Connected-nodes icon** | Multi-lane / multi-site occupancy, alarm, and fault totals |
 | **Reports & Analytics** | `/report` | **Bar-chart icon** | 6 report types (`PDF`, `CSV`, `JSON`, `XLSX`) and UpSet co-occurrence analytics |
 | **Alarm Transfer** | `/alarm-transfer` | **QR-viewfinder icon** | Offline camera/file import and export of air-gapped QR alarm handoff packages |
-| **Users & Access** | `/users` | **Person-and-gear icon** | Administrator user/role management, bulk enrollment QR invites, Passkeys, and SSO policy |
+| **Users & Access** | `/users` | **Person-and-gear icon** | Administrator user/role management, bulk enrollment QR invites, Passkeys, SSO & System Update |
 | **USB Backups** | `/usb-backups` | **USB-trident icon** | Zero-downtime continual/occasional USB NVMe incremental backups and safe eject |
 | **Runtime Extensions** | `/extensions` | **Puzzle-piece icon** | Hot-swappable OCR rules/models, `.pmtiles` maps, isotope libraries, CAs, policy packs, EML & Cargo UFF |
 | **Servers & Nodes** | `/servers` | **Cloud icon** | Local and federated remote OSCAR nodes (`oscar_fed_...` bearer or same-origin session) |
 | **Guided Walkthrough** | Top bar | **Graduation-cap icon** | Anytime read-only live refresher (`:443`) and 1-click `:8444` Practice Sandbox launcher |
-| **Help (`?`)** | Top bar | **Circled question-mark icon** | 4-language operator quick guide, glossary, 29 captioned videos, icon spotlights & Support Bundle export |
+| **Help (`?`)** | Top bar | **Circled question-mark icon** | 4-language operator quick guide, glossary, 33 captioned videos, icon spotlights & Support Bundle export |
 | **Settings** | Top bar | **Gear icon** | Language selector (`en`, `es`, `fr`, `el`), Light/Dark theme, and alarm audio preferences |
 
 ## Routine administration
@@ -221,20 +222,17 @@ After full acceptance it atomically replaces the HMAC-authenticated `CURRENT` po
 the previous non-current fully accepted schema-v2 snapshot be removed. A confirmation failure
 leaves the previous `CURRENT` authoritative. The explicit
 `backup-verify` command can run with PostgreSQL stopped: it uses a one-shot utility container and
-treats the live catalog receipt as optional. Restore additionally requires matching 3.12.0 backup,
-current-release, and backed-up release-config identities plus every exact local Compose image.
+treats the live catalog receipt as optional. Restore additionally requires matching `4.0.0+` backup,
+current-release, and backed-up release-config identities, matching PostgreSQL major version (`PG_VERSION`) for the native `/var/lib/postgresql/<major>/docker` cluster, and every exact local Compose image.
 Plan backup capacity for the old snapshot plus one complete replacement: one snapshot is the
 steady-state logical result, not the peak space required while `CURRENT` is changing. If a crash
 leaves a non-current published snapshot or private staging debris, the next locked storage command
 requires a fully authenticated and accepted schema-v2 `CURRENT`, then removes only non-current
-candidates that independently pass the same checks. Schema-v1, failed, partial, unauthenticated,
+candidates that independently pass the same checks. Failed, partial, unauthenticated,
 unaccepted, and incomplete deletion candidates are preserved with warnings. If no `CURRENT` has
 ever committed, one uniquely accepted schema-v2 candidate is adopted by reconstructing
 authenticated `CURRENT`; multiple accepted candidates are preserved for operator review.
-Use `backup-verify` before an audit, copy, or restore. Schema-v1 backups remain explicitly
-verifiable/restorable and require their historical WAL tar for authentication, but restore ignores
-that external payload because streamed `postgres/pg_wal` is sufficient; v1 is never silently treated as v2.
-`backup-prune` is retired, hidden from the menu, and performs no deletion. Keep independently
+Use `backup-verify` before an audit, copy, or restore. Single-snapshot atomic `CURRENT` rotation handles snapshot replacement automatically; manual snapshot pruning is no longer needed. Keep independently
 verified off-host copies under site policy. OSCAR does not provide point-in-time recovery.
 
 Storage commands are mutually exclusive per deployment. A concurrent backup, verify, restore,
@@ -250,38 +248,29 @@ replaces the selected backup's `VERIFIED` marker and normalizes permissions. It 
 one restorable. An optional live catalog update occurs only after deployment-volume ownership is
 proven.
 
-OSCAR 3.12.2's full storage profile is initialized with a new database and standard configuration.
-An upgrade preserves the old `config.json` and PostgreSQL volume, so it does not silently convert a
-pre-3.11.0 system to the tiered archive or enable PostgreSQL data checksums. Use a fresh deployment
-for the 3.12.0 test systems. Preserve and separately migrate any production history that policy
-requires.
+OSCAR 4.0.0 establishes the clean-start global baseline (`4.0.0 -> 4.x -> 5.x` continual in-place
+upgrades). Early pre-4.0 pilot installations (`3.5`–`3.12`) perform a fresh `oscar init` installation
+onto OSCAR 4.0.0 so PostgreSQL 19.0 + PostGIS 3.7.0 initializes with native versioned
+`PGDATA=/var/lib/postgresql/19/docker`, `--data-checksums`, zero anonymous Docker volumes, and the
+full single-pass `PARQUET_PRIMARY` storage profile. Preserve and separately archive any pre-4.0 pilot
+history that local policy requires.
 
-If a deliberately retained pre-label deployment uses unlabelled Docker volumes, follow the
-one-time `-AdoptLegacyVolumes` (Windows) or `--adopt-legacy-volumes` (Ubuntu) procedure in the
-Administrator Guide. Preserve its `.oscar-volume-adoption` receipt with `.env`, `secrets`, and
-`tls` during later clean-directory upgrades; never use adoption to join unrelated volumes. Run
-upgrades through `oscar.bat` or `oscar.sh`, not a direct `docker compose up`: setup validates the
-exact external named volumes before Compose attaches them and force-recreates every service so no
-container retains a secret/config bind or Compose provenance from the prior extracted release.
-The supported `upgrade` command also stops the application tier and runs the restartable offline
-daily-file lifecycle-index migration from the new image. It reads the retained `config.json`, skips
-when no Daily File Journal module is configured, and creates no new work markers when the journal is
-already indexed. An empty configured journal may receive its metadata. A failure leaves OSCAR
-stopped; restart-safe markers created before the failure are retained so the same upgrade can resume.
-The shared storage lock prevents a backup or restore from racing the stop, migration, or restart.
-Correct the reported storage/permission problem and rerun rather than bypassing the migration.
-The OSCAR container remains `starting` until its HTTP service and all top-level auto-start modules
-are started and every nested lane RPM/camera has completed its startup attempt. Offline devices do
-not prevent access to the Status of Health page; supported setup and storage commands wait only for
-the attempt-complete application-readiness signal before returning.
+Run all future `4.0.0+` upgrades through `oscar.bat` or `oscar.sh` (or the 1-Click Browser GUI
+**Users & Access -> System Update**), never a direct `docker compose up`: setup enforces the
+`>= 4.0.0` upgrade floor, validates the exact external named volumes (`oscar_oscar_state` and
+`oscar_postgres_data`) and `.oscar-storage-root` identities before Compose attaches them, runs any
+future PostgreSQL major-version upgrade side-by-side inside `oscar_postgres_data` with exact
+per-table row-count parity and instant zero-copy rollback on failure, and force-recreates every
+service so no container retains a secret/config bind or Compose provenance from the prior extracted
+release. The shared storage lock prevents a backup or restore from racing the ordered stop
+(`gateway -> oscar`), database check/upgrade, or restart. The OSCAR container remains `starting`
+until its HTTP service and all top-level auto-start modules are started and every nested lane
+RPM/camera has completed its startup attempt. Offline devices do not prevent access to the Status of
+Health page; supported setup and storage commands wait only for the attempt-complete
+application-readiness signal before returning.
 
 Delete the prior extracted release only after health and container-mount verification, and never
-delete a persistent archive, legacy WAL, or backup root preserved by `.env`.
-If verified pre-3.11.0 archive or enabled-backup roots are nonempty and have no root marker, the
-upgrade also requires the separate one-time `-AdoptLegacyStorageRoots` (Windows) or
-`--adopt-legacy-storage-roots` (Ubuntu) switch. It records audited adoption metadata in each archive
-or enabled-backup root; it must never be used to claim foreign data or silence a mismatched existing
-marker. A retained legacy WAL path is not an active storage root and is neither claimed nor adopted.
+delete a persistent archive or backup root preserved by `.env`.
 
 The default deployment uses HTTPS port `443`. Setup maps `oscar.local` on the OSCAR host and prints
 all LAN/Tailscale URLs covered by a newly generated certificate. Other connecting workstations must

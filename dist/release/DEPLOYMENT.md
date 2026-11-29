@@ -6,7 +6,7 @@ Start with [QUICKSTART.md](QUICKSTART.md) for installation, and see [VIDEO_GUIDE
 
 ## November 2026 NGINX security update
 
-The gateway and optional remote-access tunnel now use `nginx/nginx-unprivileged:1.30.7-alpine`. NGINX identifies this version as fixed for the November 18 vulnerabilities, including HTTP/2 CVE-2026-123007 and CVE-2026-123633 and TLS 1.3 CVE-2026-118899. See the [upstream security advisories](https://nginx.org/en/security_advisories.html).
+The gateway and optional remote-access tunnel now use `nginx/nginx-unprivileged:1.30.8-alpine`. NGINX identifies this version as fixed for the November 18 vulnerabilities, including HTTP/2 CVE-2026-123007 and CVE-2026-123633 and TLS 1.3 CVE-2026-118899. See the [upstream security advisories](https://nginx.org/en/security_advisories.html).
 
 Build and distribute this change as a new release; do not replace an already published release or image tag. Regenerate offline bundles so their `offline-images.tar` contains the patched gateway. The offline builders use new cache filenames to avoid reusing archives from before this update.
 
@@ -17,14 +17,14 @@ docker compose exec gateway nginx -v
 docker compose exec gateway nginx -t
 ```
 
-Confirm the running gateway reports `nginx/1.30.7` (or a newer patched version), passes its configuration check, and serves HTTPS, Viewer/Admin routes, and live video. HTTP/2 and TLS 1.3 remain enabled with the patched binary.
+Confirm the running gateway reports `nginx/1.30.8` (or a newer patched version), passes its configuration check, and serves HTTPS, Viewer/Admin routes (with `gzip` compression across `application/json`, `application/om+json`, `application/sml+json`, GeoJSON/JS/CSS/SVG/XML — verified at `39.91×` compression on 50-lane `systems`, `200.6 KB -> 5.0 KB` in `12.6 ms` p50 — plus `keepalive 128` and unbuffered `/sensorhub/mqtt` WebSockets), and live video. HTTP/2 and TLS 1.3 remain enabled with the patched binary.
 
 ## Supported deployment and operation hosts
 
 - Windows 11 x86-64 with Docker Desktop and WSL 2
-- Ubuntu Server 24.04 x86-64 with Docker Engine and the Compose plugin
+- Ubuntu Server 24.04 LTS or 26.04 LTS x86-64 with Docker Engine and the Compose plugin
 
-The 3.12.2 storage profile fails closed on macOS because Docker Desktop for Mac cannot satisfy this
+The 4.0.0 storage profile fails closed on macOS because Docker Desktop for Mac cannot satisfy this
 release's tested bind-root ownership and recovery-media isolation contract. Use Ubuntu or Windows
 for initialization and operation; a Mac may still be used for source inspection or non-deployment
 development.
@@ -38,14 +38,14 @@ OSCAR resource consumption divides into **baseline steady-state ingest** and **s
 
 #### Baseline reference hardware & scenario sizing matrix
 
-A **Baseline Field Server** (`8` physical x86-64 cores / `16` threads, `32 GB` RAM, `1–2 TB` TLC/enterprise NVMe SSD, dual `1 GbE` NICs for operator LAN + dedicated sensor VLAN) supports a **5-lane OCR portal** on either Ubuntu Server 24.04 LTS or Windows 11 + WSL 2 with wide headroom, and scales to a **50-lane portal** on bare-metal Ubuntu Server 24.04 LTS (`12–16` physical P-cores recommended when all `50` lanes run continual OCR):
+Because **OSCAR 4.0.0 (Beignet)** cuts steady 50-lane `oscar` CPU by **`-71%`** (`160.3% -> 45.8%`), PostgreSQL CPU by **`-87%`** (`14.8% -> 0.26–1.88%`), `oscar` RAM by **`-21%`** (`2.98 GiB -> 2.36 GiB` with JDK 25 Compact Object Headers), PostgreSQL RAM by **`-46%`** (`681.3 MiB -> 365.6 MiB`), `RAW_TELEMETRY` Parquet rows by **`-35.4%`** (live-only `dailyFile`), and PostgreSQL archival temp-disk spills to **`0.00 MiB`** (`~22.4 TB` NVMe write savings over 10 years), a **Baseline Field Server** (`4–8` physical x86-64 cores / `8–16` threads, `16–32 GB` RAM, `1 TB` TLC/enterprise NVMe SSD, dual `1 GbE` NICs for operator LAN + dedicated sensor VLAN) comfortably powers a **5-lane OCR portal** on either **Ubuntu Server 24.04 / 26.04 LTS** or **Windows 11 + WSL 2**, and an **`8–12` physical P-core / `16–32 GB` RAM / `2 TB` NVMe** bare-metal Ubuntu 24.04 / 26.04 LTS server runs a full **50-lane portal** with wide headroom (including `50/50` continual OCR and the `:8444` Training Sandbox):
 
 | Deployment Profile | RPM Count | Recommended Camera & OCR Stream Pairing (`2` Cameras/Lane Default) | Recommended Host OS | CPU (Physical x86-64 Cores) | System RAM | Primary Storage + Recommended External USB NVMe Backup | Sensor Network |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Type A — 5-Lane Gate / Regional Portal** *(covers `1–8` lanes @ `100%` OCR + optional mobile walkers)* | `5` RPMs (`1–8` range) | `10` cameras: `5× 1080p @ 15 fps` (`1 s` GOP, OCR angle) + `5× 720p @ 15 fps` (overview) — or `10× 1080p @ 15 fps` (`~18–35 Mbps` ingress) | Ubuntu Server 24.04 LTS or Windows 11 Pro + WSL 2 | `8` cores (`16` threads) baseline (`4` cores / `8` threads min) | `32 GB` baseline (`16 GB` min; `12–16 GB` `.wslconfig` cap on Windows) | `1 TB` internal NVMe SSD (`512 GB` min; `~101–123 GiB` over 10 yrs) **+ `1 TB` external USB 3.2 Gen 2 NVMe SSD (`OSCAR_BACKUP`)** | `1 GbE` dedicated sensor VLAN |
-| **Intermediate / Medium Portal** | `9–24` RPMs | `18–48` cameras (`1× 1080p @ 15 fps` OCR + `1× 720p @ 15 fps` overview per lane) | Ubuntu Server 24.04 LTS (preferred; required when `> 8` lanes run OCR) | `8–12` physical cores (`16–24` threads) | `32 GB` | `1–2 TB` TLC / enterprise internal NVMe SSD **+ `1–2 TB` external USB 3.2 Gen 2 NVMe SSD (`OSCAR_BACKUP`)** | Dedicated `1 GbE` sensor VLAN |
-| **Type B — 50-Lane Major Port of Entry** *(covers `25–50` lanes @ `100%` OCR + optional mobile walkers)* | `50` RPMs (`25–50` range) | `100` cameras: `50× 1080p @ 15 fps` (`1 s` GOP, OCR angle) + `50× 720p @ 15 fps` (overview) (`~175–300 Mbps` ingress) | **Ubuntu Server 24.04 LTS bare-metal strongly recommended** *(see OS comparison below)* | `12–16+` physical P-cores (`8` cores min for alarm-only OCR) | `32–64 GB` | `2–4 TB` high-endurance internal NVMe SSD (`2 TB` min; `~1.09–1.41 TiB` over 10 yrs) **+ `2–4 TB` external USB 3.2 Gen 2 NVMe SSD (`OSCAR_BACKUP` in `continual` mode)** | `1–2.5 GbE`+ dedicated sensor NIC |
-| **Optional Central Federation Hub ([`ORNL/oscar-federation-hub`](https://github.com/ORNL/oscar-federation-hub))** | Multi-site Zero-Trust tunnel + SSO | Outbound HTTPS `443` from site `oscar-tunnel` connectors | Ubuntu 24.04 LTS VM (cloud or on-prem, public DNS + `443`) | `2+ vCPUs` | **`8 GB` RAM** for Mode A (`--with-authentik` browser SSO console; ~`2.8 GiB` active RSS); **`4 GB` RAM** for CLI-only Mode B | `40+ GB` SSD | Public IPv4 (`TCP 80/443`, `UDP 443`) |
+| **Type A — 5-Lane Gate / Regional Portal** *(covers `1–8` lanes @ `100%` OCR + optional mobile walkers)* | `5` RPMs (`1–8` range) | `10` cameras: `5× 1080p @ 15 fps` (`1 s` GOP, OCR angle) + `5× 720p @ 15 fps` (overview) — or `10× 1080p @ 15 fps` (`~18–35 Mbps` ingress) | Ubuntu Server 24.04 / 26.04 LTS or Windows 11 Pro + WSL 2 | `4–8` cores (`8–16` threads; `4` cores / `8` threads min) | `16 GB` baseline (`16–32 GB` on Windows 11 with `8–12 GB` `.wslconfig` cap) | `1 TB` internal NVMe SSD (`512 GB` min; `~80–110 GiB` over 10 yrs) **+ `1 TB` external USB 3.2 Gen 2 NVMe SSD (`OSCAR_BACKUP`)** | `1 GbE` dedicated sensor VLAN |
+| **Intermediate / Medium Portal** | `9–24` RPMs | `18–48` cameras (`1× 1080p @ 15 fps` OCR + `1× 720p @ 15 fps` overview per lane) | Ubuntu Server 24.04 / 26.04 LTS (preferred; required when `> 8` lanes run OCR) | `6–8` physical cores (`12–16` threads) | `16–32 GB` (`16 GB` min; `32 GB` with continual OCR) | `1–2 TB` TLC / enterprise internal NVMe SSD **+ `1–2 TB` external USB 3.2 Gen 2 NVMe SSD (`OSCAR_BACKUP`)** | Dedicated `1 GbE` sensor VLAN |
+| **Type B — 50-Lane Major Port of Entry** *(covers `25–50` lanes @ `100%` OCR + optional mobile walkers)* | `50` RPMs (`25–50` range) | `100` cameras: `50× 1080p @ 15 fps` (`1 s` GOP, OCR angle) + `50× 720p @ 15 fps` (overview) (`~175–300 Mbps` ingress) | **Ubuntu Server 24.04 / 26.04 LTS bare-metal strongly recommended** *(see OS comparison below)* | `8–12` physical P-cores (`4–8` cores sufficient for alarm-only or disabled OCR) | `16–32 GB` (`16 GB` min; `32 GB` recommended for `50/50` continual OCR + page cache) | `2 TB` high-endurance internal NVMe SSD (`2–4 TB` recommended; `~0.85–1.15 TiB` over 10 yrs, `0.00 MiB` PG temp spill) **+ `2 TB` external USB 3.2 Gen 2 NVMe SSD (`OSCAR_BACKUP` in `continual` mode)** | `1–2.5 GbE`+ dedicated sensor NIC |
+| **Optional Central Federation Hub ([`ORNL/oscar-federation-hub`](https://github.com/ORNL/oscar-federation-hub))** | Multi-site Zero-Trust tunnel + SSO | Outbound HTTPS `443` from site `oscar-tunnel` connectors | Ubuntu 24.04 / 26.04 LTS VM (cloud or on-prem, public DNS + `443`) | `2+ vCPUs` | **`8 GB` RAM** for Mode A (`--with-authentik` browser SSO console; ~`2.8 GiB` active RSS); **`4 GB` RAM** for CLI-only Mode B | `40+ GB` SSD | Public IPv4 (`TCP 80/443`, `UDP 443`) |
 
 > **Standard Bill-of-Materials Recommendation — Attach a Dedicated `1–2 TB` External USB 3.2 Gen 2 NVMe SSD (`OSCAR_BACKUP`) on Every Physical Portal:**
 > Keeping a rugged `1–2 TB` external USB 3.2 Gen 2 NVMe SSD (for example, Samsung T7 Shield or Crucial X9/X10 Pro on a dedicated `15 W` USB-C port or powered USB 3.2 hub) plugged into the server in **`continual` (`15`-minute) mode** via `/usb-backups` is strongly recommended for all physical deployments—especially `9–50` lane sites:
@@ -67,24 +67,24 @@ Because the settled hybrid OCR pipeline (`sensorhub-process-ocr`) detects orient
 
 Always configure **H.264 (`Main` or `High` profile, CBR or capped VBR)** with a **`1–2` second closed GOP** (`1 s` / `15` frames recommended on OCR cameras) and disable camera Dynamic FPS / Smart Codec GOP stretching (`10+ s` keyframe gaps delay live HLS startup and short-occupancy keyframe capture). When `ocrConfig` is enabled on undersized hardware, `OcrResourceGovernor` automatically defers or sheds OCR inference above `85%` host CPU load or `< 15%` free JVM heap so radiation alarm capture and adjudication are never starved.
 
-#### Projected multi-year storage & query latency (`5` Lanes vs. `50` Lanes, Option A Split-at-Export & OCR enabled)
+#### Projected multi-year storage & query latency (`5` Lanes vs. `50` Lanes, `4.0.0 Beignet` Split-at-Export, Live-Only `dailyFile` & OCR enabled)
 
-Under measured Option A Split-at-Export (`RAW_TELEMETRY` write-once at `1.0x` write amplification + event-only `RAW_EVENTS -> DAILY_EVENTS -> MONTHLY_EVENTS` Parquet V2 compaction across all `26` allowlisted streams, `100` occupancies/lane/day, `5%–10%` radiation alarm rate, `1× 1080p @ 15 fps` OCR + `1× 720p @ 15 fps` overview camera per lane, 24-hour MP4 grace, `secondaryFrameRetentionDays = 30` pruning 4 of 5 JPEGs down to `frame-03.jpg`, and `ocrCropRetentionDays = 365`):
+Under measured **OSCAR 4.0.0 (Beignet)** Split-at-Export (`RAW_TELEMETRY` write-once at `1.0x` write amplification + event-only `RAW_EVENTS -> DAILY_EVENTS -> MONTHLY_EVENTS` Parquet V2 compaction across all `25` persisted streams with `"dailyFile"` short-circuited in `archive.liveOnlyOutputNames` for `-35.4%` telemetry rows and **`0.00 MiB` PostgreSQL temp-disk spills**, `100` occupancies/lane/day, `5%–10%` radiation alarm rate, `1× 1080p @ 15 fps` OCR + `1× 720p @ 15 fps` overview camera per lane, 24-hour MP4 grace, `secondaryFrameRetentionDays = 30` pruning 4 of 5 JPEGs down to `frame-03.jpg`, and `ocrCropRetentionDays = 365`):
 
-| Reference Deployment | Steady `oscar` `anon` RAM / `postgres` RSS | Hot Stage PG + Year-10 `oscar_archive_schema` Catalog | Net Annual Growth (`Parquet + frame-03.jpg + Catalog + CSVs`) | **Year 1** Total Disk | **Year 5** Total Disk | **Year 10** Total Disk | Certified Bounded Hot/Cold Query Latency (Year 1 → Year 10) |
+| Reference Deployment | Steady `oscar` / `postgres` RAM & CPU | Hot Stage PG + Year-10 `oscar_archive_schema` Catalog | Net Annual Growth (`Parquet + frame-03.jpg + Catalog + CSVs`) | **Year 1** Total Disk | **Year 5** Total Disk | **Year 10** Total Disk | Certified Bounded Hot/Cold Query Latency (Year 1 → Year 10) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Type A — 5 Lanes / 10 Cameras (`5/5` OCR)** | `~1.4–2.0 GiB` / `~0.6–0.8 GiB` | `< 0.8 GiB` hot + `~0.35 GiB/yr` catalog (`~3.5 GiB` Yr-10; `~4.2 GiB` on 6L) | **`~10.0–12.1 GiB / yr`** (`~7.3 GiB` write-once telemetry + `~0.3 GiB` monthly events + `~1.8–3.6 GiB` JPEGs + `~0.75 GiB` catalog/CSV) | **`~12–14 GiB`** | **`~52–62 GiB`** | **`~101–123 GiB`** | **`7–145 ms`** (Ubuntu) / **`38–275 ms`** (Win 11 WSL 2 deep probes); `365d` report `< 1–2 s` |
-| **Type B — 50 Lanes / 100 Cameras (`50/50` OCR)** | `~1.8–2.5 GiB` (`~3.4 GiB` burst peak) / `~0.6–1.1 GiB` | `< 1.6 GiB` hot + `~3.8 GiB/yr` catalog (`~38 GiB` Yr-10, bloat-gated reindex) | **`~108–140 GiB / yr`** (`~80.6–95 GiB` write-once telemetry + `~1.5–2.0 GiB` monthly events + `~18–36 GiB` JPEGs + `~7.8 GiB` catalog/CSV) | **`~120–152 GiB`** | **`~552–712 GiB`** | **`~1.09–1.41 TiB`** | **`7.2–10 ms` `latestArchived`**, **`105–152 ms` cold/mixed**, **`103–161 ms` 50L burst**, **`17 s` 31d `StatisticsOutput`**, **`580 ms` `off=1.5M`** |
+| **Type A — 5 Lanes / 10 Cameras (`5/5` OCR)** | `~1.8–2.1 GiB` / `~0.11–0.35 GiB` (`0.46%` PG CPU; `0.00 MiB` spill) | `< 0.6 GiB` hot + `~0.33 GiB/yr` catalog (`~3.3 GiB` Yr-10; `~4.0 GiB` on 6L) | **`~7.9–10.9 GiB / yr`** (`~5.1–6.2 GiB` write-once telemetry + `~0.3 GiB` monthly events + `~1.8–3.6 GiB` JPEGs + `~0.75 GiB` catalog/CSV) | **`~9.5–12.5 GiB`** | **`~41–56 GiB`** | **`~80–110 GiB`** | **`11–115 ms`** (`17.94×` Nginx gzip, `115 ms` live `dailyfile-slice`, `142–165 ms` filtered Event Log on Win 11 WSL 2); `365d` report `< 1–2 s` |
+| **Type B — 50 Lanes / 100 Cameras (`50/50` OCR)** | **`2.36 GiB`** (`45.8%` CPU) / **`365.6–645.6 MiB`** (`0.26–1.88%` CPU; `0.00 MiB` spill) | `< 1.2 GiB` hot + `~3.6 GiB/yr` catalog (`~36 GiB` Yr-10, bloat-gated reindex) | **`~84–114 GiB / yr`** (`~56–68 GiB` write-once telemetry + `~1.5–2.0 GiB` monthly events + `~18–36 GiB` JPEGs + `~7.6 GiB` catalog/CSV) | **`~95–126 GiB`** | **`~431–582 GiB`** | **`~0.85–1.15 TiB`** | **`12.2–28.1 ms` ConSys p50**, **`39.91×` Nginx gzip**, **`11.0 ms` live `dailyfile-slice`**, **`265–332 ms` O(1) across `1.747M` alarms (`off=405..1.5M`)**, **`17 s` 31d `StatisticsOutput`** |
 | **Per Mobile Detector (`RS-350` Backpack / `Kromek D5` Walker)** | `< 20 MiB` JVM incremental | `0` rows in `ONLY oscar.obs` (`PARQUET_PRIMARY` allowlisted) | **`~1.5–4.4 GiB / yr`** (`8h/day` patrol) or **`~4.4–13 GiB / yr`** (`24/7` continuous 1,024-ch spectra + 1 Hz GPS in `RAW_TELEMETRY`) | `~1.5–13 GiB` | `~7.5–65 GiB` | `~15–130 GiB` | Bounded `<= 24 h` `/map` patrol-track replay; `< 50 ms` live `/lane-view` spectrum |
 
-*(See [`docs/RELEASE_NOTES_AND_UPGRADE_GUIDE.md`](../../docs/RELEASE_NOTES_AND_UPGRADE_GUIDE.md#3-multi-year-system-resources--performance-projections-5-lane--50-lane-reference-deployments-with-hybrid-ocr) for the full Day 1 → Year 10 subsystem breakdown.)*
+*(See [`docs/RELEASE_NOTES_AND_UPGRADE_GUIDE.md`](../../docs/RELEASE_NOTES_AND_UPGRADE_GUIDE.md#3-multi-year-system-resources--performance-projections-5-lane--50-lane-reference-deployments-with-option-a-split-at-export--hybrid-ocr) for the full Day 1 → Year 10 subsystem breakdown.)*
 
-#### Native Ubuntu Server 24.04 LTS vs. Windows 11 + WSL 2 at scale
+#### Native Ubuntu Server 24.04 & 26.04 LTS vs. Windows 11 + WSL 2 at scale
 
-Under sustained **50-lane + 100-camera + 50-lane OCR** `PARQUET_PRIMARY` operation, `cgroup v2` telemetry (`memory.stat`) shows the `oscar` container holds steady at **`~1.8–2.24 GiB` of true anonymous process memory** (`~3.4 GiB` peak under full 27-scenario regression + OCR/EML/sandbox load inside `-Xmx4g`) and `postgres` at **`~0.60–0.85 GiB` RSS**. Raw `docker stats` `MemUsage` additionally counts `~0.7–4.3 GiB` of clean, kernel-reclaimable Linux filesystem page cache (`file`) alongside `anon` memory (plus `Local9pParquetCache`'s bounded `2–8 GiB` native `ext4` Parquet disk cache on Windows WSL 2). Both host platforms pass full functional and endurance validation, with an important architectural difference at high lane counts:
+Under sustained **50-lane + 100-camera** `PARQUET_PRIMARY` operation on **OSCAR 4.0.0 (Beignet)** (`JDK 25 LTS` + `-XX:+UseCompactObjectHeaders` + G1GC idle-heap uncommitting inside `-Xms1g -Xmx6g` + PostgreSQL 19.0 + `liveOnlyOutputNames: ["dailyFile"]`), the `oscar` container holds steady at **`2.36 GiB` RAM and `45.8%` CPU** (down `-71%` CPU and `-21%` RAM from `v3.12.2`) while `postgres` holds at **`365.6 MiB` RAM (`645.6 MiB` at `236.1M`-row 34-day staging scale) and `0.26–1.88%` CPU** with **`0.00 MiB` PostgreSQL temp-disk spills** (`0` spilling queries). Both host platforms pass full functional and endurance validation, with an important architectural difference at high lane counts:
 
-- **Ubuntu Server 24.04 LTS (native Linux Docker bridge + native `ext4` NVMe):** Delivers metronome-steady `200 ms` (`5 Hz`) RPM sample ingestion across all `50` lanes with zero TCP reader bunching (`~23%` 7-day mean CPU on `8` threads, **`7.2–9.9 ms`** archived `resultTime=latest`, **`105–152 ms`** cold/mixed Parquet queries, **`103–161 ms`** 50-lane burst, and **`17 s`** full 31-day `StatisticsOutput` across `277.5M` archived rows). **Choose Ubuntu Server 24.04 bare-metal for `25–50+` lane portals, `50–100` camera deployments, or `> 8` OCR lanes.**
-- **Windows 11 + Docker Desktop / WSL 2:** Routes inbound sensor TCP streams through Docker Desktop's user-space network proxy and virtualized Hyper-V/`9p` storage layers (`~2.5–3×` higher cold-query latency than native `ext4`). At `50`-lane + `100`-camera concurrency on compact workstation hardware, brief (`0.4–1.0 s`) host I/O or proxy scheduling pauses can bunch `2–5` consecutive `5 Hz` RPM samples into micro-bursts on live detector plots without dropping samples or delaying alarms. **Windows 11 + WSL 2 is well-suited for Type A (`1–8` lane, e.g. `5–6` lane) portals with `100%` per-lane OCR (`~1.95 GiB` `anon` RAM, `~6%` PostgreSQL CPU, and zero `5 Hz` RPM sample bunching)** while federating higher-density portals onto an Ubuntu Server 24.04 bare-metal HQ node (`25–50` lanes @ `100%` OCR). If Windows 11 is required above `20` non-OCR lanes, use a desktop/workstation CPU with `8–12+` physical performance cores, `32–64 GB` host RAM (`20–32 GB` assigned to `%USERPROFILE%\.wslconfig`), dedicated internal NVMe storage (never external USB drives for active volumes), and run `.\oscar.bat prepare-host`.
+- **Ubuntu Server 24.04 & 26.04 LTS (native Linux Docker bridge + native `ext4`/ZFS NVMe):** Delivers metronome-steady `200 ms` (`5 Hz`) RPM sample ingestion across all `50` lanes with zero TCP reader bunching (`45.8%` steady OSCAR CPU, `0.26–1.88%` PostgreSQL CPU, **`12.2–28.1 ms`** ConSys p50, **`39.91×`** Nginx gzip, **`11.0 ms`** live `dailyfile-slice`, **`265–332 ms`** O(1) deep-offset queries across `1.747M` alarms / `236.1M` rows, and **`17 s`** full 31-day `StatisticsOutput`). **Choose Ubuntu Server 24.04 or 26.04 LTS bare-metal for `25–50+` lane portals, `50–100` camera deployments, or `> 8` OCR lanes.**
+- **Windows 11 + Docker Desktop / WSL 2:** Routes inbound sensor TCP streams through Docker Desktop's user-space network proxy and virtualized Hyper-V/`9p` storage layers (mitigated by `ParquetArchiveReader.isPathOn9pMount()` and `Local9pParquetCache`'s bounded `2–8 GiB` native `ext4` cache). **Windows 11 + WSL 2 is well-suited for Type A (`1–8` lane, e.g. `5–6` lane) portals with `100%` per-lane OCR (`2.08 GiB` `oscar` RAM, `114.8 MiB` `postgres` RAM at `0.46%` CPU, `0.00 MiB` temp spills, `-41%` lower peak CPU vs. `3.12.2`, `17.94×` Nginx gzip, and zero `5 Hz` RPM sample bunching)** while federating higher-density portals onto an Ubuntu Server 24.04 / 26.04 LTS bare-metal HQ node (`25–50` lanes @ `100%` OCR). If Windows 11 is required above `20` non-OCR lanes, use a desktop/workstation CPU with `8–12` physical performance cores, `32 GB` host RAM (`16–20 GB` assigned to `%USERPROFILE%\.wslconfig`), dedicated internal NVMe storage (never external USB drives for active volumes), and run `.\oscar.bat prepare-host`.
 
 ### Windows 11 unattended server preparation
 
@@ -152,18 +152,18 @@ reservations, as well as `wsl2-sparse-vhd` (`[experimental] sparseVhd=true`), `g
 Windows' `Public` firewall profile (which blocks inbound Docker Desktop port publishing on `443`),
 pass `-ConfigureLanHttpsFirewall` (or `.\oscar.bat prepare-host -ConfigureLanHttpsFirewall`) to
 switch connected wired `802.3` Ethernet adapters to `Private` and configure a scoped
-`OSCAR-HTTPS-Gateway-In` rule (`TCP 443,80`, `Private,Domain`, `LocalSubnet` and `100.64.0.0/10`).
+`OSCAR-HTTPS-Gateway-In` rule (`TCP 443,80`, `Private,Domain`, `LocalSubnet` and the RFC 6598 Tailscale carrier-grade NAT range).
 
-### Ubuntu 24.04 unattended server preparation, hotel-room staging & air-gapped cutover
+### Ubuntu 24.04 & 26.04 LTS unattended server preparation, hotel-room staging & air-gapped cutover
 
-Ubuntu Server 24.04 LTS defaults to a `100 GiB` `ubuntu-lv` root logical volume even on multi-terabyte NVMe drives, offers a Snap-confined `docker` installer checkbox that breaks bind mounts, leaves `unattended-upgrades` or desktop sleep targets unguarded, and can stall boot for 120 seconds on air-gapped multi-NIC portals without internet or DHCP. Run `configure-ubuntu-host.sh` through `oscar.sh` before or after `init` (and see [UBUNTU_FIELD_SETUP_GUIDE.md](../../docs/UBUNTU_FIELD_SETUP_GUIDE.md) plus `ubuntu/` for declarative `autoinstall`, Netplan, and Ansible templates, bootable USB links, and unknown-IP sensor discovery):
+Ubuntu Server 24.04 and 26.04 LTS default to a `100 GiB` `ubuntu-lv` root logical volume even on multi-terabyte NVMe drives, offer a Snap-confined `docker` installer checkbox that breaks bind mounts, leave `unattended-upgrades` or desktop sleep targets unguarded, and can stall boot for 120 seconds on air-gapped multi-NIC portals without internet or DHCP. Run `configure-ubuntu-host.sh` through `oscar.sh` before or after `init` (and see [UBUNTU_FIELD_SETUP_GUIDE.md](../../docs/UBUNTU_FIELD_SETUP_GUIDE.md) plus `ubuntu/` for declarative `autoinstall`, Netplan, and Ansible templates, bootable USB links, and unknown-IP sensor discovery):
 
 ```sh
 sudo bash oscar.sh host-check
 sudo bash oscar.sh prepare-host --expand-lvm --configure-ufw
 ```
 
-`host-check` audits Ubuntu LVM headroom, Docker/Compose health, `gateway-tls-cert` expiration (`<= 30 d` WARN, `<= 7 d`/expired FAIL), `postgres-xid-headroom` (`age(datfrozenxid)`), SSH hardening, and network stability. In `compose.yaml` and `.env.example`, OSCAR also defaults `oscar-postgres-1` to `shm_size: 256m` (preventing PostgreSQL 16 parallel maintenance from exhausting Docker's `64 MiB` `/dev/shm`) and configures `OSCAR_JAVA_OPTS` with G1GC concurrent periodic idle-heap uncommitting (`-XX:G1PeriodicGCInterval=300000 -XX:+G1PeriodicGCInvokesConcurrent -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=35`) so quiet portals return unused heap pages back to the host OS.
+`host-check` audits Ubuntu LVM headroom, Docker/Compose health, `gateway-tls-cert` expiration (`<= 30 d` WARN, `<= 7 d`/expired FAIL), `postgres-xid-headroom` (`age(datfrozenxid)`), SSH hardening, and network stability. In `compose.yaml` and `.env.example`, OSCAR tunes PostgreSQL 19.0 (`shm_size: 256m`, `shared_buffers=512MB`, `work_mem=32MB`, `random_page_cost=1.1`, `effective_io_concurrency=64`, `io_method=worker`, `io_max_workers=6`, `io_combine_limit=256kB`, `wal_compression=lz4`, preventing parallel maintenance from exhausting `/dev/shm`), prunes `~112 MiB` of unused foreign-arch JavaCPP/FFmpeg native JARs (`oscar-4.0.0.zip`: `588 MiB -> 476 MiB`), and configures JDK 25 LTS `OSCAR_JAVA_OPTS` with compact object headers and G1GC concurrent periodic idle-heap uncommitting (`-XX:+UseCompactObjectHeaders -XX:G1PeriodicGCInterval=300000 -XX:+G1PeriodicGCInvokesConcurrent -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=35` — empirically selected over Generational ZGC after live 50-lane Ubuntu testing measured `2.36 GiB` RAM and `45.8%` CPU on G1GC vs. `6.54 GiB` RAM and `327.5%` CPU on ZGC, while `-XX:AOTCache` is omitted because OpenJDK 25 disables non-system class archiving under `org.sensorhub.utils.NativeClassLoader`).
 
 When pre-staging a server off-site (for example, on hotel Wi-Fi/DHCP with the site schematic in hand before traveling to an offline, no-DHCP portal):
 
@@ -313,10 +313,10 @@ strict browser-side prerequisites that do not apply to local PBKDF2 password sig
 1. **A domain name (not a raw IP literal):** Opening `https://198.51.100.10/` continues to support
    username + password sign-in (including phone-free facilities), but browsers disable WebAuthn on
    IPv4/IPv6 literals. Always open OSCAR via a domain name such as `https://oscar.local`,
-   `https://oscar.ubuntu`, or `https://oscar.win`. When operating **multiple OSCAR servers on the
+   `https://gate-north.site.internal`, or `https://gate-south.site.internal`. When operating **multiple OSCAR servers on the
    same LAN**, give each node its own distinct hostname during `init` (for example,
-   `sudo bash oscar.sh init --hostname oscar.ubuntu` on node 1 and
-   `.\oscar.bat init -Hostname oscar.win` on node 2) so host entries, TLS certificates, and Passkey
+   `sudo bash oscar.sh init --hostname gate-north.site.internal` on node 1 and
+   `.\oscar.bat init -Hostname gate-south.site.internal` on node 2) so host entries, TLS certificates, and Passkey
    relying-party IDs (`rpId`) never collide.
 2. **A trusted HTTPS certificate without bypassed browser warnings:** Clicking past an untrusted
    certificate warning puts Chrome, Edge, and Safari into a degraded TLS state that blocks Passkey
@@ -329,12 +329,12 @@ strict browser-side prerequisites that do not apply to local PBKDF2 password sig
     even when the LAN cable is unplugged.
   - *Whole-LAN (recommended for multiple laptops and phones):* Add Local DNS (`A`) records on the site
     router or internal DNS server mapping each node's hostname to its static LAN IP (for example,
-    `oscar.ubuntu -> 198.51.100.10` and `oscar.win -> 198.51.100.20`).
+    `gate-north.site.internal -> 198.51.100.10` and `gate-south.site.internal -> 198.51.100.20`).
   - *Per-workstation fallback (air-gapped LAN without router DNS access):* Map the hostname(s) in each
     client workstation's `hosts` file:
-    - macOS / Linux: `printf '198.51.100.10\toscar.ubuntu\n198.51.100.20\toscar.win\n' | sudo tee -a /etc/hosts`
+    - macOS / Linux: `printf '198.51.100.10\tgate-north.site.internal\n198.51.100.20\tgate-south.site.internal\n' | sudo tee -a /etc/hosts`
     - Windows (elevated PowerShell):
-      `Add-Content -Path C:\Windows\System32\drivers\etc\hosts -Value "198.51.100.10`toscar.ubuntu"; ipconfig /flushdns`
+      `Add-Content -Path C:\Windows\System32\drivers\etc\hosts -Value "198.51.100.10`tgate-north.site.internal"; ipconfig /flushdns`
 - **Step 2 — Issue an `<= 825`-day LAN Root-CA certificate when macOS/iOS clients or multiple nodes are present (optional on Windows/Linux-only single nodes):**
   Generate a one-time site Root CA (`oscar-lan-root-ca.crt`), sign an `820`-day leaf certificate
   containing all DNS and IP Subject Alternative Names (`SAN`s) for each node, and shred the Root CA
@@ -345,8 +345,8 @@ strict browser-side prerequisites that do not apply to local PBKDF2 password sig
     -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
     -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -keyout ca.key -out oscar-lan-root-ca.crt
-  openssl req -newkey rsa:3072 -nodes -subj "/CN=oscar.ubuntu" -keyout server.key -out server.csr
-  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:oscar.ubuntu,DNS:oscar.local,DNS:localhost,IP:198.51.100.10,IP:127.0.0.1\n' > server.ext
+  openssl req -newkey rsa:3072 -nodes -subj "/CN=gate-north.site.internal" -keyout server.key -out server.csr
+  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:gate-north.site.internal,DNS:oscar.local,DNS:localhost,IP:198.51.100.10,IP:127.0.0.1\n' > server.ext
   openssl x509 -req -in server.csr -CA oscar-lan-root-ca.crt -CAkey ca.key -CAcreateserial \
     -out leaf.crt -days 820 -sha256 -extfile server.ext
   cat leaf.crt oscar-lan-root-ca.crt > server.crt
@@ -354,11 +354,11 @@ strict browser-side prerequisites that do not apply to local PBKDF2 password sig
   ```
   Pass `--tls-mode import --certificate server.crt --private-key server.key` during `init`, or to
   rename an **existing** deployment without re-initializing or losing data: update
-  `OSCAR_HOSTNAME=oscar.ubuntu` in `.env`, copy `server.crt` and `server.key` into `tls/`, update
-  `127.0.0.1 oscar.ubuntu` in the host's `hosts` file, and run
+  `OSCAR_HOSTNAME=gate-north.site.internal` in `.env`, copy `server.crt` and `server.key` into `tls/`, update
+  `127.0.0.1 gate-north.site.internal` in the host's `hosts` file, and run
   `docker compose up -d --force-recreate gateway`.
 - **Step 3 — Trust the public certificate (`oscar-lan-root-ca.crt` or `tls/server.crt`) once on each client device:**
-  Use `certutil -addstore -f Root .\oscar-lan-root-ca.crt` on Windows, `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain oscar-lan-root-ca.crt` on macOS, or `update-ca-certificates` + `certutil -d "sql:$HOME/.pki/nssdb"` on Linux. One shared `oscar-lan-root-ca.crt` trusts every OSCAR node signed by that batch. Because WebAuthn scopes Passkeys to the exact domain (`rpId`), a Passkey enrolled at `https://oscar.ubuntu` signs in locally and across the LAN via `https://oscar.ubuntu`; if the same user also connects through a public Zero-Trust tunnel domain (`https://site.example.org`), they simply click **Add a Passkey or Security Key** once on that tunnel URL under the same OSCAR account.
+  Use `certutil -addstore -f Root .\oscar-lan-root-ca.crt` on Windows, `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain oscar-lan-root-ca.crt` on macOS, `update-ca-certificates` + `certutil -d "sql:$HOME/.pki/nssdb"` on Linux, or on **Android** copy `oscar-lan-root-ca.crt` (must have `CA:TRUE`) to **Downloads** and install it under **Settings -> Security & privacy -> More security & privacy -> Encryption & credentials -> Install a certificate -> CA certificate** (then restart Chrome). One shared `oscar-lan-root-ca.crt` trusts every OSCAR node signed by that batch. Because WebAuthn scopes Passkeys to the exact domain (`rpId`), a Passkey enrolled at `https://gate-north.site.internal` signs in locally and across the LAN via `https://gate-north.site.internal`; if the same user also connects through a public Zero-Trust tunnel domain (`https://site.example.org`), they simply click **Add a Passkey or Security Key** once on that tunnel URL under the same OSCAR account.
 
 For ordinary LAN operation, create a site DNS record pointing the configured hostname at the
 OSCAR host's static address. A per-workstation hosts entry is an acceptable isolated-test fallback,
@@ -392,7 +392,7 @@ Extract the offline ZIP into a local NTFS directory. From an Administrator Windo
 The equivalent CLI command is `oscar.bat verify`. Verification requires the exact bundle inventory:
 every allowed regular payload file appears once in `SHA256SUMS`, every listed digest matches, only
 OSCAR's closed non-executable runtime state paths (`.env`, `.oscar-init-state`,
-`.oscar-volume-adoption`, the four `secrets/*.txt` files, `tls/server.{crt,key}`, and
+the four `secrets/*.txt` files, `tls/server.{crt,key}`, and
 `pre-restore-<id>` credential backups) may exist outside `SHA256SUMS` after initialization, and no
 extra, linked, reparse-point, aliased, or prefix-colliding path is accepted. OSCAR records a receipt
 for audit, but every later mutating `init` or `upgrade` repeats the full pass before it can execute a
@@ -454,7 +454,7 @@ Docker Compose mounts secrets read-only. On Ubuntu, the setup CLI makes `secrets
 
 ### Authentication, offline Passkeys, persistent sessions, SSO & remote-access tunnel
 
-OSCAR 3.12.2 manages operator and service identities without requiring command-line edits or external internet access:
+OSCAR 4.0.0 manages operator and service identities without requiring command-line edits or external internet access:
 
 1. **Persistent "Stay Signed In Until Logout" Sessions & High-Throughput Auth Hardening:** Fresh configurations default `idleTimeoutSeconds = 0`, `absoluteTimeoutSeconds = 0`, `persistSessions = true`, and `allowKeepSignedIn = true` (`persistentCookieMaxAgeSeconds = 31536000`). Only SHA-256 digests of active `OSCAR_SESSION` cookies are stored in `/var/lib/oscar/.moduledata/oscar-identity.json` (`0600`), bounded by an automatic per-user session cap so long-running headless/kiosk clients never cause unbounded identity-store growth, while a short-TTL verified Basic Auth credential cache eliminates redundant 310,000-iteration PBKDF2 hashing on burst API/MQTT polling without caching failed logins. Dedicated gatehouse workstations stay signed in across browser restarts, host reboots, and `oscar upgrade` until the user clicks **Log Out** or an administrator disables/revokes the account. Shared shift kiosks can switch to timed sessions (for example, `30m` idle / `8h` max) in **Users & Access -> Sign-In & SSO Policy**.
 2. **Non-IT Users & Access Console (`/users` in OSCAR Viewer):**
@@ -523,7 +523,7 @@ Organizations that operate multiple firewalled or NATed OSCAR sites and want a s
    ```sh
    ./oscar-hub.sh add-site north-gate --display-name "North Gate Portal" --with-trusted-headers
    ```
-   Copy `state/tokens/north-gate.token` securely to that OSCAR 3.12.2 host and run OSCAR's built-in remote-access helper (then delete the temporary token file):
+   Copy `state/tokens/north-gate.token` securely to that OSCAR 4.0.0 host and run OSCAR's built-in remote-access helper (then delete the temporary token file):
    ```sh
    # Ubuntu Server 24.04
    sudo bash oscar-remote-access.sh configure \
@@ -546,7 +546,7 @@ Organizations that operate multiple firewalled or NATed OSCAR sites and want a s
    - **Coexistence with Local Offline Accounts & Node Data Federation:** Central `oidc`/`tunnel` accounts never overwrite local `authSource = "local"` accounts, so site-local Passkeys and PBKDF2 passwords continue working on the local LAN during WAN outages. For server-to-server alarm/video aggregation onto a Central OSCAR Viewer, mint a dedicated `oscar_fed_...` **Federation Service Token** on each site and add `north-gate.hub.example.org` (`HTTPS`, port `443`) on Central's **Servers** page so disabling a human employee never interrupts site-to-central telemetry.
    - **Zero-Trust Remote Practice Sandbox (`https://<site>-sandbox.<hub>`):** `oscar-hub.sh add-site` and `oscar.sh remote-access` automatically register a companion **`<site>-sandbox.<hub>`** Web service over the **same single outbound `oscar-tunnel` connector token** (`octelium connect --serve-all` -> loopback `127.0.0.1:18444` -> `https://host.docker.internal:8444`). Remote users click **Launch Practice Sandbox** inside **Guided Walkthrough** or **Help (`?`)** on `https://<site>.<hub>` and open **`https://<site>-sandbox.<hub>`** over standard HTTPS `:443` with valid **Let's Encrypt TLS**, **shared parent-domain WebAuthn Passkeys (`rpId = <hub>`)**, Authentik OIDC / Verified Tunnel SSO, and `/sensorhub/admin` split-pane training enabled inside `<site>-sandbox.<hub>` (while `/sensorhub/admin` remains blocked on operational `<site>.<hub>`), alongside direct `https://<host>:8444` access on the local LAN.
 
-The application configuration is copied into the `oscar_state` volume on first startup. Runtime configuration saves update only that persistent copy. Application libraries and viewer assets remain read-only in the image. PostgreSQL data is stored in the `postgres_data` volume. OSCAR 3.12.2 uses a long-lived host bind for the primary Parquet cold tier (`OSCAR_ARCHIVE_DIR`) so multi-year archives can reside on a dedicated host volume, survive `docker compose down -v` or Docker Desktop resets, and undergo direct host-side ACL, `.oscar-storage-root`, and offline backup verification; on Windows WSL 2 `9p`/`drvfs` mounts, OSCAR automatically caches SHA-256-verified Parquet generations inside a disk-proportional (`2–8 GiB`, excluded from backups) native `ext4` cache (`/var/lib/oscar/.cache/oscar-9p-parquet-cache`) so repeat historical queries avoid cross-VM `9p` read amplification without giving up host-bind durability. Keep `OSCAR_JAVA_OPTS` aligned with `.env.example` rather than forcing oversized `ForkJoinPool.common.parallelism` values on 4–8 core hosts. PostgreSQL runs with `archive_mode=off`, no external archive command, and no WAL bind. An existing `OSCAR_WAL_ARCHIVE_DIR` is preserved only to avoid deleting legacy data; current schema-v1/v2 restore does not use it. Fresh deployments set `OSCAR_BACKUP_MODE=disabled`; after explicit `single` opt-in, `OSCAR_BACKUP_DIR` is an operator-selected safe absolute host path that does not overlap the release or archive roots and is never mounted into a long-running service. A separate physical drive is recommended for failure isolation but is not required. A Docker named-volume backup or Parquet copy alone is incomplete.
+The application configuration is copied into the `oscar_state` volume on first startup. Runtime configuration saves update only that persistent copy. Application libraries and viewer assets remain read-only in the image. PostgreSQL 19.0 + PostGIS 3.7.0 data is stored in the `postgres_data` volume mounted directly at `/var/lib/postgresql` using native versioned `PGDATA=/var/lib/postgresql/19/docker` (zero anonymous Docker volumes). OSCAR 4.0.0 uses a long-lived host bind for the primary Parquet cold tier (`OSCAR_ARCHIVE_DIR`) so multi-year archives can reside on a dedicated host volume, survive `docker compose down -v` or Docker Desktop resets, and undergo direct host-side ACL, `.oscar-storage-root`, and offline backup verification; on Windows WSL 2 `9p`/`drvfs` mounts, OSCAR automatically caches SHA-256-verified Parquet generations inside a disk-proportional (`2–8 GiB`, excluded from backups) native `ext4` cache (`/var/lib/oscar/.cache/oscar-9p-parquet-cache`) so repeat historical queries avoid cross-VM `9p` read amplification without giving up host-bind durability. Keep `OSCAR_JAVA_OPTS` aligned with `.env.example` (JDK 25 LTS with `-XX:+UseCompactObjectHeaders` and G1GC concurrent idle-heap uncommitting) rather than forcing oversized `ForkJoinPool.common.parallelism` values on 4–8 core hosts. The Nginx TLS gateway keeps `keepalive 128` to `oscar_backend` and serves `/sensorhub/mqtt` with explicit unbuffered WebSocket proxying (`proxy_buffering off; proxy_request_buffering off;`). PostgreSQL runs with `archive_mode=off`, no external archive command, and no WAL bind. Fresh deployments set `OSCAR_BACKUP_MODE=disabled`; after explicit `single` opt-in, `OSCAR_BACKUP_DIR` is an operator-selected safe absolute host path that does not overlap the release or archive roots and is never mounted into a long-running service. A separate physical drive is recommended for failure isolation but is not required. A Docker named-volume backup or Parquet copy alone is incomplete.
 
 The OSCAR service keeps the general-purpose `/tmp` tmpfs `noexec`. Embedded Java native libraries,
 including DuckDB JDBC and JavaCPP/FFmpeg, are extracted instead to a separate 256 MiB tmpfs at
@@ -644,14 +644,15 @@ Every reported privilege flag for `oscar_app` must be false. A host scan must sh
 
 ## Upgrade
 
-### Zero-Login GUI & Single-Command Host System Update (`3.12.0+`)
+### Zero-Login GUI & Single-Command Host System Update (`4.0.0+`, Production Stable & Opt-In Dev Channels)
 
-Administrators on connected or air-gapped `3.12.0+` deployments can upgrade directly from the browser console without any GitHub account, OAuth sign-in, or Personal Access Token:
+Administrators on connected or air-gapped `4.0.0+` deployments (including `4.0.0` and newer) can upgrade directly from the browser console without any GitHub account, OAuth sign-in, or Personal Access Token:
 
 1. Sign in to OSCAR Viewer as an **Administrator** and open **Users & Access -> System Update** (`/users?tab=update`), or open **Help (`?`) -> Open System Update**.
-2. **Connected sites:** Click **Check GitHub for Updates** (resolves `https://github.com/ORNL/oscar/releases/latest` and `.zip.sha256` anonymously with zero REST API rate-limit quota), review the release summary and SHA-256 digest, optionally enable **Create an encrypted backup snapshot before upgrading**, and click **Download & Install**.
-3. **Air-gapped / offline sites:** Under **Air-Gapped / Offline Release `.zip` Upload**, select `oscar-<version>.zip` (or `oscar-<version>-ubuntu-x86_64-offline-full.zip` / `oscar-<version>-windows-x86_64-offline-images.zip`) and click **Upload & Install Bundle**.
-4. Equivalent zero-login host CLI commands (`oscar-update.sh` / `oscar-update.ps1`, registered automatically as a detached host agent during `init`, `start`, `restart`, and `upgrade`, or disabled via `OSCAR_GUI_UPDATE=disabled` in `.env`):
+2. **Release Channel (`Production (Stable — Latest)` vs. `Development (Pre-release — Opt-in)`):** By default, every node tracks **`Production (Stable — Latest)`** (`https://github.com/ORNL/oscar/releases/latest`), ensuring production deployments never receive pre-release builds automatically. Sites evaluating upcoming builds can explicitly opt into **`Development (Pre-release — Opt-in)`** in the UI (persisted in `.moduledata/update-control/channel.json`, or via `sudo bash oscar.sh update channel dev` / `.\oscar.bat update channel dev`) to discover GitHub Pre-releases (`v4.0.0-dev.x`, `v4.1.0-dev.x`) zero-login via `releases.atom` alongside clear **Dev Pre-release** warnings. Switching back to **`Production (Stable — Latest)`** cleanly promotes the node in-place to the next stable GA release once published.
+3. **Connected sites:** Click **Check GitHub for Updates** (resolves `releases/latest` or `releases.atom` and `.zip.sha256` anonymously with zero REST API rate-limit quota), review the release summary, channel badge, and SHA-256 digest, optionally enable **Create an encrypted backup snapshot before upgrading**, and click **Download & Install**.
+4. **Air-gapped / offline sites:** Under **Air-Gapped / Offline Release `.zip` Upload**, select `oscar-<version>.zip` (or `oscar-<version>-ubuntu-x86_64-offline-full.zip` / `oscar-<version>-windows-x86_64-offline-images.zip`) and click **Upload & Install Bundle**.
+5. Equivalent zero-login host CLI commands (`oscar-update.sh` / `oscar-update.ps1`, supporting `--channel stable|dev` and `update channel [stable|dev]`, registered automatically as a detached host agent during `init`, `start`, `restart`, and `upgrade`, or disabled via `OSCAR_GUI_UPDATE=disabled` in `.env`):
 
 ```sh
 bash oscar.sh update check
@@ -665,9 +666,9 @@ sudo bash oscar.sh update apply
 
 If container startup or HTTPS `/healthz` readiness fails during cutover, the host update agent automatically rolls back to the untouched previous release directory and restores service.
 
-### Manual Clean-Directory Upgrade
+### Manual Clean-Directory Upgrade (`4.0.0+` Continual Upgrade Path)
 
-For a 3.12.0-or-newer same-storage-profile upgrade, create and verify a coordinated snapshot first when the site has explicitly selected `OSCAR_BACKUP_MODE=single`. A disabled site must use its separately approved protection procedure or opt in through `upgrade` before invoking backup or restore. A pre-3.11.0 release does not have this CLI; use that release's supported backup/export procedure and retain the old system read-only until the separately qualified migration is complete. Extract the new release into a clean sibling directory; do not overlay it on the previous release because removed files would otherwise remain in the image build context. Copy only `.env`, `secrets/`, and `tls/` from the existing deployment into the clean release directory. If the deployment has a `.oscar-volume-adoption` receipt, copy that file too. Preserve `OSCAR_BACKUP_MODE`, the absolute active `OSCAR_ARCHIVE_DIR` and `OSCAR_BACKUP_DIR` values, and any existing absolute `OSCAR_WAL_ARCHIVE_DIR` compatibility binding; setup must never delete legacy roots or data while changing modes. Before starting services, use `docker compose config` to confirm the archive bind and the absence of a PostgreSQL WAL bind, then inspect the single mode and backup-root entries in `.env`. Compose attaches the exact external volumes `oscar_oscar_state` and `oscar_postgres_data`; setup owns their creation and validates deployment identity. Then run:
+For any `4.0.0`-or-newer in-place upgrade (`4.0.0 -> 4.x -> 5.x`), create and verify a coordinated snapshot first when the site has explicitly selected `OSCAR_BACKUP_MODE=single` (or sync an attached `OSCAR_BACKUP` USB NVMe drive). A disabled site must use its separately approved protection procedure or opt in through `upgrade` before invoking backup or restore. Pre-4.0 pilot releases (`3.5`–`3.12`) are outside the `4.0.0+` in-place upgrade floor and require a fresh `oscar init` installation on `4.0.0`; `upgrade` fails closed before mutating `.env` or images if `OSCAR_VERSION < 4.0.0`. Extract the new release into a clean sibling directory; do not overlay it on the previous release because removed files would otherwise remain in the image build context. Copy only `.env`, `secrets/`, and `tls/` from the existing deployment into the clean release directory. Preserve `OSCAR_BACKUP_MODE` and the absolute active `OSCAR_ARCHIVE_DIR` and `OSCAR_BACKUP_DIR` values; setup must never delete existing data while changing modes. Before starting services, use `docker compose config` to confirm the archive bind, the native `postgres_data:/var/lib/postgresql` mount, and the absence of a PostgreSQL WAL bind, then inspect the mode and backup-root entries in `.env`. Compose attaches the exact external volumes `oscar_oscar_state` and `oscar_postgres_data`; setup owns their creation and validates deployment identity. Then run:
 
 ```powershell
 .\oscar.bat upgrade
@@ -677,26 +678,7 @@ For a 3.12.0-or-newer same-storage-profile upgrade, create and verify a coordina
 sudo bash oscar.sh upgrade
 ```
 
-The command preserves existing settings and data while normalizing the required 3.12.0 managed
-bindings: deployment identity, exact backup mode, absolute external storage roots, and the canonical backup-key
-binding. A legacy deployment may also receive a generated backup key plus explicit volume/root
-adoption metadata when the corresponding adoption options are supplied. After those guarded
-normalizations it updates `OSCAR_VERSION`, validates Compose, prepares the versioned images,
-stops the application tier, and runs the new image's restartable offline daily-file lifecycle-index
-migration using the Daily File Journal root, journal directory, and calendar zone from the persisted
-`/var/lib/oscar/config.json`. If that module is absent the narrow migration is skipped. An already
-indexed journal creates no new work markers; an empty configured journal may receive its durable
-metadata. Completion metadata is committed last, so a crash or validation failure may leave only
-idempotent work markers plus an explicit restart marker. OSCAR remains stopped and the same
-`upgrade` command is safe to retry. The deployment-scoped storage lock excludes backup, restore,
-and archive-administration commands from the ordered stop through migration and the force-recreated,
-health-checked restart. The workflow retains the fixed `oscar_state`
-and `postgres_data` volumes plus the exact external archive and preserved legacy/backup roots. Recreating every
-container is required even when an image and service model are unchanged: release-local secret,
-certificate, and gateway-config bind sources and the Compose `working_dir`/`config_files` provenance
-must point to the new clean release directory. It never removes volumes or external storage roots.
-OSCAR health includes complete recursive module readiness, so a successful command cannot return
-while lane RPM or camera initialization is still in flight.
+The command enforces the fail-closed `>= 4.0.0` upgrade floor, preserves existing settings and data while validating deployment identity, exact backup mode, absolute external storage roots, and canonical credential bindings, updates `OSCAR_VERSION`, validates Compose, prepares the versioned images, stops `gateway` and `oscar` in dependency order under the deployment-scoped storage lock, performs an automatic side-by-side PostgreSQL major-version upgrade whenever the target `oscar-postgis` image advances the PostgreSQL major version (moving `/var/lib/postgresql/<old_major>` to `/var/lib/postgresql/.oscar-rollback-<old_major>` via atomic same-volume `rename(2)`, initializing `/var/lib/postgresql/<target_major>/docker` with `--data-checksums`, verifying exact per-table row-count parity, performing instant zero-copy rollback on any error including `compose up --wait`, and removing `.oscar-rollback-<old_major>` only after all services become healthy), and force-recreates all containers cleanly. The workflow retains the fixed `oscar_state` and `postgres_data` volumes plus the exact external archive and backup roots. Recreating every container is required even when an image and service model are unchanged: release-local secret, certificate, and gateway-config bind sources and the Compose `working_dir`/`config_files` provenance must point to the new clean release directory. It never removes volumes or external storage roots. OSCAR health includes complete recursive module readiness, so a successful command cannot return while lane RPM or camera initialization is still in flight.
 
 Confirm the result with `oscar.bat status`
 (Windows) or `sudo bash oscar.sh status` (Ubuntu).
@@ -704,36 +686,24 @@ Confirm the result with `oscar.bat status`
 Retire the previous extracted release directory only after all upgraded services are healthy and
 `docker inspect` confirms that every container's release-local bind sources and Compose
 `working_dir`/`config_files` labels refer to the new directory. The absolute archive and backup
-roots intentionally continue to refer to the persistent paths copied in `.env`; a legacy-WAL
-binding only preserves the location of existing compatibility data. Do not remove a
+roots intentionally continue to refer to the persistent paths copied in `.env`. Do not remove a
 previous release's parent or sibling storage directory merely because its service containers were
 replaced.
 
-Setup creates both named volumes with an `OSCAR_DEPLOYMENT_ID` label and refuses missing, mixed, or
-foreign ownership. Compose treats those exact names as external resources and never creates or
-relabels them. For a pre-label deployment only, first verify from the old release and Docker
-metadata that **both** `oscar_oscar_state` and `oscar_postgres_data` belong together. Then acknowledge
-that one-time adoption with `oscar.bat upgrade -AdoptLegacyVolumes` or
-`sudo bash oscar.sh upgrade --adopt-legacy-volumes`. Setup records both immutable Docker volume
-creation times and the deployment ID in `.oscar-volume-adoption`; later mismatches fail closed.
-Never use this switch to combine volumes from different installations, and preserve the receipt on
-every subsequent clean-directory upgrade.
+Setup creates both named volumes (`oscar_oscar_state` and `oscar_postgres_data`) with an
+`OSCAR_DEPLOYMENT_ID` label and refuses missing, mixed, or foreign ownership. Compose treats those
+exact names as external resources and never creates or relabels them. Each host-bound archive and
+enabled-backup root likewise receives an administrator-owned `.oscar-storage-root` version-1 identity
+bound to `OSCAR_DEPLOYMENT_ID` and the exact root kind. Setup rejects a foreign UUID, swapped kind,
+unsafe marker, or unexpected nonempty root before claiming any path. Backups exclude these host-local
+markers, and restore preserves and revalidates the target markers instead of accepting identities
+from backup media.
 
-Storage-root ownership is a separate gate. New roots receive an administrator-owned
-`.oscar-storage-root` version-1 identity bound to `OSCAR_DEPLOYMENT_ID` and the exact root kind. A
-nonempty pre-3.11.0 active archive or backup root without that marker requires a one-time, reviewed
-`oscar.bat upgrade -AdoptLegacyStorageRoots` or
-`sudo bash oscar.sh upgrade --adopt-legacy-storage-roots`. The marker records the adoption time and
-actor. Setup rejects a foreign UUID, swapped kind, unsafe marker, or unacknowledged nonempty root
-before claiming any path. Backups exclude these host-local markers, and restore preserves and
-revalidates the target markers instead of accepting identities from backup media. A retired
-legacy-WAL tree is neither claimed nor mutated by current setup.
+The OSCAR application libraries and exported Viewer are part of the `oscar:<version>` image. A restart does not rebuild that image. To test OSCAR 4.0.0 from a connected release artifact, prepare the clean release directory as described above. Use `init` and fresh state for a new 4.0.0 deployment; use `upgrade` when upgrading an existing `4.0.0+` deployment in place. Confirm that `docker compose images` reports `oscar:4.0.0` before accepting the test result.
 
-The OSCAR application libraries and exported Viewer are part of the `oscar:<version>` image. A restart does not rebuild that image. To test OSCAR 3.12.2 from a connected release artifact, prepare the clean release directory as described above. Use `init` and fresh state for the complete 3.12.0 storage profile; use `upgrade` only when intentionally retaining the existing storage/configuration profile. Confirm that `docker compose images` reports `oscar:3.12.2` before accepting the test result.
+Release image tags are immutable once published. Connected `init` and `upgrade` rebuild both local image contexts (`oscar:4.0.0` and `oscar-postgis:4.0.0`) before recreating services, even when those tags already exist, so a pre-release same-tag iteration cannot silently retain an older application or restore helper. On Ubuntu this is equivalent to `OSCAR_VERSION=4.0.0 docker compose build oscar postgres`. The Windows setup performs two bounded `docker build` operations, including `docker build --platform linux/amd64 --build-arg OSCAR_VERSION=4.0.0 --tag oscar-postgis:4.0.0 --file postgis/Dockerfile postgis`; this avoids Docker Compose 5.6's in-tree Dockerfile entitlement regression without granting wildcard filesystem access. The regression platform check requires each packaged helper to match its deployed image byte-for-byte. Never replace a published `oscar:4.0.0` image with different contents.
 
-Release image tags are immutable once published. Connected `init` and `upgrade` rebuild both local image contexts (`oscar:3.12.2` and `oscar-postgis:3.12.2`) before recreating services, even when those tags already exist, so a pre-release same-tag iteration cannot silently retain an older application or restore helper. On Ubuntu this is equivalent to `OSCAR_VERSION=3.12.0 docker compose build oscar postgres`. The Windows setup performs two bounded `docker build` operations, including `docker build --platform linux/amd64 --build-arg OSCAR_VERSION=3.12.0 --tag oscar-postgis:3.12.2 --file postgis/Dockerfile postgis`; this avoids Docker Compose 5.6's in-tree Dockerfile entitlement regression without granting wildcard filesystem access. The regression platform check requires each packaged helper to match its deployed image byte-for-byte. Never replace a published `oscar:3.12.2` image with different contents.
-
-The default configuration for a new installation is labeled `OSCAR 3.12.2`. An upgrade preserves `/var/lib/oscar/config.json`, including a customized deployment name, so the Admin UI may continue to display the prior or site-specific label. Do not overwrite that value merely to display a version number. Use `OSCAR_VERSION` in `.env` and `docker compose images` to verify the running release. The OSCAR image also stamps that value into the OCI `org.opencontainers.image.version` label; inspect it on PowerShell or a POSIX shell with `docker image inspect oscar:3.12.2 --format '{{json .Config.Labels}}'` and require the label value `3.12.2` before accepting the image.
+The default configuration for a new installation is labeled `OSCAR 4.0.0`. An upgrade preserves `/var/lib/oscar/config.json`, including a customized deployment name, so the Admin UI may continue to display the prior or site-specific label. Do not overwrite that value merely to display a version number. Use `OSCAR_VERSION` in `.env` and `docker compose images` to verify the running release. The OSCAR image also stamps that value into the OCI `org.opencontainers.image.version` label; inspect it on PowerShell or a POSIX shell with `docker image inspect oscar:4.0.0 --format '{{json .Config.Labels}}'` and require the label value `4.0.0` before accepting the image.
 
 On Windows, setup and storage administration stream every bounded shell body and direct `psql`
 statement into the one-shot container over UTF-8 standard input. The direct `docker run` adapter owns
@@ -745,11 +715,9 @@ quoted values exactly under Windows PowerShell 5.1 native argument handling. A f
 check leaves the receipt in `INITIALIZING`; correct the reported problem and rerun `oscar.bat init`
 from the same release and protected runtime state rather than deleting the volumes.
 
-### 3.12.2 storage migration boundary
+### 4.0.0 clean-start baseline & forward upgrade contract
 
-OSCAR 3.12.2 changes the default database module, write path, daily-file source capture, media-retention format, and PostgreSQL initialization. `upgrade` deliberately does not overwrite the saved module configuration or recreate the PostgreSQL cluster, so an upgraded pre-3.11.0 system does not automatically gain the complete 3.12.0 storage profile or data checksums.
-
-Initialize the current test systems and new production systems with a fresh 3.12.0 database/configuration. If existing production history must be retained, keep the old system read-only after a verified backup and use a separately designed and tested migration. Do not delete production volumes merely to make the new module start. Follow the parity, restore-drill, and bounded hot-deletion validation in [`../../docs/STORAGE_OPERATIONS.md`](../../docs/STORAGE_OPERATIONS.md).
+OSCAR 4.0.0 establishes the permanent clean-start global foundation: native versioned PostgreSQL 19.0 + PostGIS 3.7.0 (`PGDATA=/var/lib/postgresql/19/docker`, `--data-checksums`, zero anonymous volumes), JDK 25 LTS, Ubuntu 24.04 & 26.04 Dual-LTS support, and single-pass streaming `PARQUET_PRIMARY` with WGS-84 spatial catalog envelopes. Early pre-4.0 pilot installations (`3.5`–`3.12`) are replaced with a fresh `oscar init` installation on `4.0.0` (keep any prior pilot system read-only after export if local policy requires it), and every subsequent `4.0.0 -> 4.x -> 5.x` release — including future PostgreSQL major versions — upgrades cleanly in place without legacy adoption switches. Follow the parity, restore-drill, and bounded hot-deletion validation in [`../../docs/STORAGE_OPERATIONS.md`](../../docs/STORAGE_OPERATIONS.md).
 
 The OSCAR container keeps `/var/lib/oscar/config.json` readable and writable only by the OSCAR runtime user (`0600`) and repairs older read-only copies during startup. After importing a lane CSV, wait for every lane to appear under **Sensors**, select the global **Save** action, restart OSCAR, and confirm that the same lanes reload. Historical systems in PostgreSQL are not proof that runtime sensor modules were saved; an empty **Sensors** tree after restart indicates that the module configuration was not persisted.
 
@@ -757,9 +725,9 @@ On Windows, OSCAR grants the local `docker-users` group read-only access to the 
 
 ## Storage administration
 
-The release implements an opt-in one-current-snapshot backup/verification/restore workflow,
+The release implements an opt-in one-current-snapshot backup/verification/restore workflow (with automatic atomic `CURRENT` snapshot rotation),
 retention holds, and archive status, integrity, portable export, and restartable tokenized deletion
-commands. `backup-prune` is retired and performs no deletion. The full procedures are in:
+commands. The full procedures are in:
 
 - [`../../docs/STORAGE_ARCHITECTURE.md`](../../docs/STORAGE_ARCHITECTURE.md)
 - [`../../docs/DATA_LIFECYCLE.md`](../../docs/DATA_LIFECYCLE.md)
@@ -807,20 +775,26 @@ and both named-volume ownership identities; only offline-capable `backup-verify`
 those live dependencies. Verification is still an acceptance mutation: it publishes/replaces
 `VERIFIED` and normalizes backup permissions, and may update the live catalog only after proving
 volume ownership.
-Fresh deployments default to backup mode `disabled`; backup, verification, restore, and the retired
-prune command fail with opt-in guidance until setup changes the mode to `single`. For a fresh
-database, the standard data lifecycle explicitly selects `PARQUET_PRIMARY`: all 22 allowlisted
-operational and evidentiary outputs (`gammaCounts`, `gammaThreshold`,
-`neutronCounts`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`,
-`status`, `emlContextual`, `emlScanContextual`, `emlAnalysis`, `dailyFile`, `connectionStatus`,
-`occupancyStatus`, `tamper`, `occupancy`, `adjudication`, `report`, `siteStatistics`,
-`nationalSummary`, `vehicleOcr`) commit first to LOGGED, UTC-aligned
-30-minute PostgreSQL staging children (with startup route reconciliation, retroactive Parquet
-migration, and `VACUUM (FULL, ANALYZE) ONLY obs` compaction for any legacy unarchived parent-table rows). A one-minute worker makes a closed child eligible after a five-minute safety delay; a
-detector timestamp more than five minutes ahead of the database receipt clock is rejected. After
-manifest-last activation, object re-hash, exact row/UUID parity, and population of `oscar_obs_latest`,
-`oscar_archive_schema` summary counters, and `oscar_event_locator`, OSCAR transactionally detaches
-and drops the complete child, retiring at most eight children per cycle. There is no three-day raw
+Fresh deployments default to backup mode `disabled`; backup, verification, restore, and manual
+pruning commands fail with opt-in guidance until setup changes the mode to `single`. For a fresh
+database, `PARQUET_PRIMARY` is the sole supported storage mode (`StorageMode.HOT_RETENTION` is
+`@Deprecated` and fails closed at startup; `:8444` `oscar-sandbox` runs `PARQUET_PRIMARY` with
+`enabled=false`): all **25** persisted operational, evidentiary, and mobile outputs (`gammaCounts`,
+`gammaThreshold`, `neutronCounts`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`,
+`foregroundReport`, `status`, `emlContextual`, `emlScanContextual`, `emlAnalysis`,
+`connectionStatus`, `occupancyStatus`, `tamper`, `occupancy`, `adjudication`, `report`,
+`siteStatistics`, `nationalSummary`, `vehicleOcr`, `location`, `alarm`,
+`KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport`) commit first via direct
+child multi-row batched inserts to LOGGED, UTC-aligned 30-minute PostgreSQL staging children, while
+`"dailyFile"` is short-circuited in `archive.liveOnlyOutputNames: ["dailyFile"]` (`0` PostgreSQL,
+WAL, or Parquet rows, streaming live over ConSys MQTT and served for both live-today and historical
+days via `DailyFileJournalService` `/buckets/dailyfiles/dailyfile-slice`). A one-minute worker makes
+a closed child eligible after a five-minute safety delay and streams rows zero-spill off
+`osg_*_time_id_asc_idx` (`0.00 MiB` temp spill); a detector timestamp more than five minutes ahead
+of the database receipt clock is rejected. After zero-temp-table `UNNEST + sha256` manifest-last
+activation, object re-hash, single-connection `verifyHotColdParity()` parity, and population of
+`oscar_obs_latest`, **26** `oscar_archive_schema` summary counters, and `oscar_event_locator`, OSCAR
+transactionally detaches and drops the complete child, retiring at most eight children per cycle. There is no three-day raw
 PostgreSQL overlap in this mode. The normal staging budget is at most 60 minutes, but this is an
 operational SLO rather than a hard deadline during backlog, failure, lock contention, or downtime.
 Static singleton configuration streams (`sensorLocation`, `adjudicationCodes`, `siteInfo`) remain in

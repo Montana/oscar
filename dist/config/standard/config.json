@@ -137,7 +137,7 @@
         "uiClass": "com.botts.ui.oscar.forms.OSCARServiceForm"
       }
     ],
-    "deploymentName": "OSCAR 3.12.2",
+    "deploymentName": "OSCAR 4.0.0",
     "enableLandingPage": false,
     "id": "5cb05c9c-9123-4fa1-8731-ffaa51489678",
     "autoStart": true,
@@ -331,7 +331,6 @@
           "emlContextual",
           "emlScanContextual",
           "emlAnalysis",
-          "dailyFile",
           "connectionStatus",
           "occupancyStatus",
           "tamper",
@@ -345,6 +344,9 @@
           "alarm",
           "KromekDetectorRadiometricsV1Report",
           "KromekSerialRadiometricStatusReport"
+        ],
+        "liveOnlyOutputNames": [
+          "dailyFile"
         ]
       },
       "id": "bfbd6d58-1a4a-40b4-999d-381a1489cbb5",

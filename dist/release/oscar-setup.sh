@@ -8,7 +8,7 @@ command_name=${1:-help}
 if (($#)); then shift; fi
 
 case "$command_name" in
-    backup|backup-verify|backup-prune|restore|archive)
+    backup|backup-verify|restore|archive)
         exec bash "$script_dir/oscar-storage.sh" "$command_name" "$@"
         ;;
     usb-backup|continual-backup)
@@ -48,8 +48,6 @@ auto_network_sans=true
 add_hosts=true
 non_interactive=false
 skip_start=false
-adopt_legacy_volumes=false
-adopt_legacy_storage_roots=false
 backup_mode_value=''
 backup_directory_value=''
 prerequisites_mode=auto
@@ -84,8 +82,7 @@ OSCAR deployment administration
   sudo ./oscar.sh refresh-tls [--hostname oscar.local] [--tls-san DNS_OR_IP]...
   sudo ./oscar.sh reset-admin-password [--user admin] [--must-change] [--password-stdin]
   sudo ./oscar.sh check|verify|start|stop|restart|status
-  sudo ./oscar.sh upgrade [--adopt-legacy-volumes] [--adopt-legacy-storage-roots]
-      [--backup-mode disabled|single] [--backup-dir ABSOLUTE_PATH]
+  sudo ./oscar.sh upgrade [--backup-mode disabled|single] [--backup-dir ABSOLUTE_PATH]
   sudo ./oscar.sh logs [--service all|oscar|postgres|gateway] [--tail 200] [--follow]
   sudo ./oscar.sh support-bundle [--tail 2500] [--output PATH]
   sudo ./oscar.sh backup
@@ -131,8 +128,6 @@ while (($#)); do
         --skip-hosts-entry) add_hosts=false; shift ;;
         --non-interactive) non_interactive=true; shift ;;
         --skip-start) skip_start=true; shift ;;
-        --adopt-legacy-volumes) adopt_legacy_volumes=true; shift ;;
-        --adopt-legacy-storage-roots) adopt_legacy_storage_roots=true; shift ;;
         --backup-mode) backup_mode_value=${2:?missing backup mode}; shift 2 ;;
         --backup-dir) backup_directory_value=${2:?missing backup directory}; shift 2 ;;
         --prerequisites) prerequisites_mode=${2:?missing prerequisite mode}; shift 2 ;;
@@ -163,7 +158,7 @@ require_admin() {
 
 require_supported_storage_host() {
     [[ $(uname -s) != Darwin ]] ||
-        fail "OSCAR $(release_version) storage deployment is not supported on macOS Docker Desktop because its unprivileged bind-mount transport cannot preserve both service write access and administrator-only root identity protection. Use Ubuntu 24.04 or Windows."
+        fail "OSCAR $(release_version) storage deployment is not supported on macOS Docker Desktop because its unprivileged bind-mount transport cannot preserve both service write access and administrator-only root identity protection. Use Ubuntu 24.04/26.04 LTS or Windows."
 }
 
 offline_manifest_hash() {
@@ -238,12 +233,16 @@ install_bundled_prerequisites() {
     heading 'Docker prerequisite'
     case "$(uname -s)" in
         Linux)
-            local installer_dir="$script_dir/installers/ubuntu-24.04-x86_64"
+            local host_os_ver='24.04'
+            if [[ -f /etc/os-release ]]; then
+                host_os_ver=$(. /etc/os-release && printf '%s' "${VERSION_ID:-24.04}")
+            fi
+            local installer_dir="$script_dir/installers/ubuntu-${host_os_ver}-x86_64"
             local packages=()
             if [[ -d $installer_dir ]]; then
                 while IFS= read -r -d '' package; do packages+=("$package"); done < <(find "$installer_dir" -maxdepth 1 -type f -name '*.deb' -print0)
             fi
-            ((${#packages[@]})) || fail "Docker is unavailable. Place the official Ubuntu 24.04 x86-64 Docker .deb bundle in $installer_dir and run setup again."
+            ((${#packages[@]})) || fail "Docker is unavailable. Place the official Ubuntu ${host_os_ver} x86-64 Docker .deb bundle in $installer_dir and run setup again."
             printf 'Installing bundled official Docker packages...\n'
             dpkg -i "${packages[@]}"
             systemctl enable --now docker
@@ -492,28 +491,20 @@ require_managed_environment_bindings() {
     [[ -z $value || $value == /* ]] || fail 'A preserved OSCAR_WAL_ARCHIVE_DIR must be an absolute path.'
 }
 
-is_pre_3110_release_version() {
-    local value=$1 major minor patch
-    [[ $value =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 1
-    major=$((10#${BASH_REMATCH[1]}))
-    minor=$((10#${BASH_REMATCH[2]}))
-    patch=$((10#${BASH_REMATCH[3]}))
-    ((major < 3 || (major == 3 && minor < 11)))
-}
-
-normalize_legacy_backup_key_binding() {
-    local env_file="$script_dir/.env" source_version source_version_count count
-    [[ -f $env_file && ! -L $env_file ]] || fail 'Deployment .env must be a regular file.'
-    [[ $(configured_backup_mode) == single ]] || return 0
-    source_version_count=$(awk -F= '$1 == "OSCAR_VERSION" { count++ } END { print count+0 }' "$env_file")
-    ((source_version_count == 1)) || return 0
+assert_upgrade_source_version_supported() {
+    local source_version target_version major
     source_version=$(get_env_value OSCAR_VERSION)
-    is_pre_3110_release_version "$source_version" || return 0
-    count=$(awk -F= '$1 == "OSCAR_BACKUP_KEY_FILE" { count++ } END { print count+0 }' "$env_file")
-    if ((count == 0)); then
-        set_env_value OSCAR_BACKUP_KEY_FILE ./secrets/backup-key.txt
-        printf 'Added the canonical backup-key binding required for a pre-3.11.0 deployment upgrade.\n'
+    target_version=$(release_version)
+    if [[ $source_version == local && $target_version == local ]]; then
+        return 0
     fi
+    if [[ $source_version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+        major=$((10#${BASH_REMATCH[1]}))
+        if ((major >= 4)); then
+            return 0
+        fi
+    fi
+    fail "In-place upgrades to OSCAR $target_version require an existing OSCAR 4.0.0 or newer deployment (found ${source_version:-missing}). Pre-4.0 pilot installations must perform a fresh OSCAR 4.0.0 install ('oscar init'); all future 4.x and 5.x upgrades are supported in place."
 }
 
 require_canonical_credential_bindings() {
@@ -536,20 +527,15 @@ EOF
 configure_storage_paths() {
     # Storage must outlive a versioned release directory. Persist absolute
     # sibling paths in .env so copying .env into a clean release cannot silently
-    # attach empty archive/backup directories. A retired legacy-WAL binding is
-    # preserved byte-for-byte when present but is never created or rewritten.
-    local parent stable_root name suffix value legacy_default sibling_default
+    # attach empty archive/backup directories.
+    local parent stable_root name suffix value sibling_default
     parent=$(CDPATH= cd -- "$script_dir/.." && pwd -P)
     stable_root="$parent/oscar-storage"
     while IFS=: read -r name suffix; do
         [[ $name != OSCAR_BACKUP_DIR || $(configured_backup_mode) == single ]] || continue
         value=$(get_env_value "$name")
-        case $name in
-            OSCAR_ARCHIVE_DIR) legacy_default=./data/archive ;;
-            OSCAR_BACKUP_DIR) legacy_default=./backups ;;
-        esac
         sibling_default="../oscar-storage/$suffix"
-        if [[ -z $value || $value == "$legacy_default" || $value == "$sibling_default" ]]; then
+        if [[ -z $value || $value == "$sibling_default" ]]; then
             set_env_value "$name" "$stable_root/$suffix"
         elif [[ $value == /* ]]; then
             # The storage CLI performs the strict normalized-path,
@@ -621,55 +607,10 @@ validate_init_receipt() {
         fail 'The OSCAR initialization receipt contains duplicate or missing fields.'
 }
 
-read_adoption_receipt_value() {
-    local name=$1 receipt="$script_dir/.oscar-volume-adoption"
-    [[ -f $receipt && ! -L $receipt ]] || return 0
-    awk -F= -v name="$name" '$1 == name { print substr($0, index($0, "=") + 1); exit }' "$receipt"
-}
-
-write_volume_adoption_receipt() {
-    local deployment_id=$1 receipt="$script_dir/.oscar-volume-adoption" temporary state_created postgres_created
-    state_created=$(docker volume inspect --format '{{.CreatedAt}}' oscar_oscar_state)
-    postgres_created=$(docker volume inspect --format '{{.CreatedAt}}' oscar_postgres_data)
-    [[ -n $state_created && -n $postgres_created ]] || fail 'Docker did not provide stable creation identities for the legacy volumes.'
-    temporary=$(mktemp "$script_dir/.oscar-volume-adoption.tmp.XXXXXX")
-    {
-        printf 'format=oscar-volume-adoption\n'
-        printf 'version=1\n'
-        printf 'deployment_id=%s\n' "$deployment_id"
-        printf 'oscar_state_created_at=%s\n' "$state_created"
-        printf 'postgres_data_created_at=%s\n' "$postgres_created"
-        printf 'adopted_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    } >"$temporary"
-    chmod 0600 "$temporary"
-    mv -f "$temporary" "$receipt"
-}
-
-validate_volume_adoption_receipt() {
-    local deployment_id=$1 receipt="$script_dir/.oscar-volume-adoption" state_created postgres_created
-    [[ -f $receipt && ! -L $receipt ]] || return 1
-    [[ $(wc -l <"$receipt" | tr -d '[:space:]') == 6 &&
-       $(grep -Fxc 'format=oscar-volume-adoption' "$receipt") == 1 &&
-       $(grep -Fxc 'version=1' "$receipt") == 1 &&
-       $(grep -Ec '^deployment_id=' "$receipt") == 1 &&
-       $(grep -Ec '^oscar_state_created_at=' "$receipt") == 1 &&
-       $(grep -Ec '^postgres_data_created_at=' "$receipt") == 1 &&
-       $(grep -Ec '^adopted_at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "$receipt") == 1 ]] || return 1
-    [[ $(read_adoption_receipt_value deployment_id) == "$deployment_id" ]] || return 1
-    state_created=$(docker volume inspect --format '{{.CreatedAt}}' oscar_oscar_state 2>/dev/null || true)
-    postgres_created=$(docker volume inspect --format '{{.CreatedAt}}' oscar_postgres_data 2>/dev/null || true)
-    [[ -n $state_created && -n $postgres_created &&
-       $(read_adoption_receipt_value oscar_state_created_at) == "$state_created" &&
-       $(read_adoption_receipt_value postgres_data_created_at) == "$postgres_created" ]]
-}
-
 assert_deployment_volume_ownership() {
-    local allow_adoption=${1:-false} deployment_id state_label postgres_label
+    local deployment_id state_label postgres_label
     deployment_id=$(get_env_value OSCAR_DEPLOYMENT_ID)
-    if ! valid_deployment_id "$deployment_id"; then
-        $allow_adoption || fail 'OSCAR_DEPLOYMENT_ID is missing or invalid. Legacy volumes require the explicit --adopt-legacy-volumes upgrade acknowledgment.'
-        deployment_id=$(ensure_deployment_id)
-    fi
+    valid_deployment_id "$deployment_id" || fail 'OSCAR_DEPLOYMENT_ID is missing or invalid in .env.'
     docker volume inspect oscar_oscar_state >/dev/null 2>&1 || fail 'Required Docker volume is missing: oscar_oscar_state.'
     docker volume inspect oscar_postgres_data >/dev/null 2>&1 || fail 'Required Docker volume is missing: oscar_postgres_data.'
     state_label=$(volume_deployment_label oscar_oscar_state)
@@ -677,15 +618,7 @@ assert_deployment_volume_ownership() {
     if [[ $state_label == "$deployment_id" && $postgres_label == "$deployment_id" ]]; then
         return 0
     fi
-    if [[ $state_label != "$postgres_label" || ( -n $state_label && $state_label != uninitialized ) ]]; then
-        fail 'OSCAR named volumes have mixed or foreign deployment identities. Refusing to attach or mutate them.'
-    fi
-    if validate_volume_adoption_receipt "$deployment_id"; then
-        return 0
-    fi
-    $allow_adoption || fail 'The existing volumes are unlabelled legacy state. Re-run upgrade once with --adopt-legacy-volumes after verifying that both volumes belong to this deployment; preserve .oscar-volume-adoption with future clean-directory upgrades.'
-    write_volume_adoption_receipt "$deployment_id"
-    printf 'Adopted legacy OSCAR volumes for deployment %s; audit receipt: %s/.oscar-volume-adoption\n' "$deployment_id" "$script_dir"
+    fail 'OSCAR named volumes do not match this deployment identity (missing, mixed, or foreign com.botts.oscar.deployment-id labels). Refusing to attach or mutate them.'
 }
 
 preflight_fresh_init() {
@@ -734,6 +667,17 @@ ensure_fresh_init_volumes() {
     [[ $receipt_id == "$deployment_id" ]] || fail 'The OSCAR initialization receipt does not match .env.'
     [[ $receipt_state == INITIALIZING || $receipt_state == COMPLETE ]] ||
         fail 'The OSCAR initialization receipt state is invalid.'
+    if [[ $receipt_state == INITIALIZING && $(id -u) -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
+        # Stop any lingering host bridge timers from a prior installation before
+        # creating fresh oscar_oscar_state so background pollers cannot create
+        # root-owned .moduledata paths before Docker's first-mount UID 10001 copy-up.
+        systemctl --no-ask-password stop \
+            oscar-sandbox-agent.timer oscar-sandbox-agent.service \
+            oscar-update-agent.timer oscar-update-agent.service \
+            oscar-usb-backup-status.timer oscar-usb-backup-status.service \
+            oscar-usb-backup-agent.service \
+            oscar-continual-backup.timer oscar-continual-backup.service >/dev/null 2>&1 || true
+    fi
     for volume in oscar_oscar_state oscar_postgres_data; do
         if ! docker volume inspect "$volume" >/dev/null 2>&1; then
             [[ $receipt_state == INITIALIZING ]] ||
@@ -1056,7 +1000,7 @@ finalize_pending_fresh_init() {
     [[ $checksums == on ]] || fail "Fresh OSCAR $expected_version initialization requires PostgreSQL data checksums."
     compose exec -T postgres sh -eu -c '
         expected_version=$1
-        marker=/var/lib/postgresql/data/.oscar-data-checksum-init
+        marker="${PGDATA:?PGDATA is required}/.oscar-data-checksum-init"
         test -f "$marker" && test ! -L "$marker"
         test "$(wc -l <"$marker" | tr -d "[:space:]")" = 4
         test "$(grep -Fxc format=oscar-storage-profile "$marker")" = 1
@@ -1667,7 +1611,7 @@ case "$command_name" in
         ;;
     start)
         require_admin; require_supported_storage_host; require_docker; configured || fail 'Run init before starting OSCAR.'
-        assert_deployment_volume_ownership false
+        assert_deployment_volume_ownership
         assert_deployment_images_available
         compose up --detach --no-build --pull never --wait --wait-timeout 240
         ensure_storage_database_features
@@ -1684,7 +1628,7 @@ case "$command_name" in
         ;;
     restart)
         require_admin; require_supported_storage_host; require_docker; configured || fail 'Run init before restarting OSCAR.'
-        assert_deployment_volume_ownership false
+        assert_deployment_volume_ownership
         assert_deployment_images_available
         stop_deployment_ordered
         compose up --detach --no-build --pull never --wait --wait-timeout 240
@@ -1759,7 +1703,7 @@ case "$command_name" in
         assert_deployment_paths_safe
         require_docker
         base_configured || fail 'Run init before resetting an OSCAR account password.'
-        assert_deployment_volume_ownership false
+        assert_deployment_volume_ownership
         [[ $reset_user =~ ^[A-Za-z0-9._@-]{2,64}$ ]] || fail "Invalid --user value: $reset_user"
         [[ ${reset_user,,} != svc-fed-* ]] || fail "Cannot reset password on federation service user: $reset_user"
 
@@ -1832,9 +1776,9 @@ case "$command_name" in
         assert_offline_bundle_integrity
         require_docker; base_configured || fail 'This release directory has not been initialized.'
         require_upgrade_environment_keys
+        assert_upgrade_source_version_supported
         heading 'Upgrade preflight'
         normalize_backup_mode_for_upgrade
-        normalize_legacy_backup_key_binding
         current_backup_mode=$(configured_backup_mode)
         target_backup_mode=${backup_mode_value:-$current_backup_mode}
         if [[ $target_backup_mode == disabled && -n $backup_directory_value ]]; then
@@ -1846,7 +1790,7 @@ case "$command_name" in
         [[ -z $backup_mode_value ]] || set_env_value OSCAR_BACKUP_MODE "$backup_mode_value"
         [[ -z $backup_directory_value ]] || set_env_value OSCAR_BACKUP_DIR "$backup_directory_value"
         require_canonical_credential_bindings
-        assert_deployment_volume_ownership "$adopt_legacy_volumes"
+        assert_deployment_volume_ownership
         configure_storage_paths
         require_unique_literal_environment_keys
         target_version=$(release_version)
@@ -1858,12 +1802,10 @@ case "$command_name" in
         protect_deployment_files
         printf 'Preparing OSCAR %s\n' "$target_version"
         prepare_deployment_images
-        prepare_storage_args=(prepare-directories)
-        $adopt_legacy_storage_roots && prepare_storage_args+=(--adopt-existing)
-        bash "$script_dir/oscar-storage.sh" "${prepare_storage_args[@]}"
+        bash "$script_dir/oscar-storage.sh" prepare-directories
         # The storage command keeps its deployment-scoped lock across the
-        # ordered stop, config-aware journal migration, and force-recreated
-        # restart. Persistent named volumes are retained throughout.
+        # ordered stop, PostgreSQL major-version upgrade (when needed), and
+        # force-recreated restart. Persistent named volumes are retained throughout.
         bash "$script_dir/oscar-storage.sh" upgrade-state
         ensure_storage_database_features
         finalize_pending_fresh_init

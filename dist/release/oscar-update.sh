@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OSCAR Zero-Login GitHub & Offline Bundle System Update Manager (Ubuntu 24.04 LTS)
+# OSCAR Zero-Login GitHub & Offline Bundle System Update Manager (Ubuntu 24.04 / 26.04 LTS)
 # Discovers, SHA-256 verifies, extracts to a clean sibling release directory, and
 # upgrades OSCAR in place (with automatic fail-safe rollback on failure) without
 # requiring a GitHub account, Personal Access Token, or docker.sock inside containers.
@@ -63,28 +63,112 @@ json_escape() {
     printf '%s' "$s"
 }
 
-validate_semver_311() {
+validate_semver_format() {
     local v=${1:-}
     [[ $v =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]] || fail "Invalid release version format: $v"
-    local major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
-    if (( major < 3 || (major == 3 && minor < 11) )); then
-        fail "In-place system update requires OSCAR 3.11.0 or newer (received $v)."
+}
+
+is_semver_40() {
+    local v=${1:-}
+    [[ $v =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]] || return 1
+    (( BASH_REMATCH[1] >= 4 ))
+}
+
+validate_semver_40() {
+    local v=${1:-}
+    validate_semver_format "$v"
+    if ! is_semver_40 "$v"; then
+        fail "In-place system update requires OSCAR 4.0.0 or newer (received $v)."
     fi
 }
 
+normalize_channel() {
+    local raw=${1:-}
+    case "${raw,,}" in
+        dev|prerelease|pre-release|development) printf 'dev' ;;
+        *) printf 'stable' ;;
+    esac
+}
+
+validate_channel_arg() {
+    local raw=${1:-}
+    case "${raw,,}" in
+        stable|dev) printf '%s' "${raw,,}" ;;
+        *) fail "Unsupported release channel: ${raw:-<empty>} (expected stable or dev)." ;;
+    esac
+}
+
+get_persisted_channel() {
+    local ctrl_dir
+    ctrl_dir=$(resolve_control_dir || true)
+    if [[ -n $ctrl_dir && -f "$ctrl_dir/channel.json" ]]; then
+        local ch
+        ch=$(sed -n 's/.*"channel"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ctrl_dir/channel.json" | head -n 1)
+        if [[ -n $ch ]]; then
+            normalize_channel "$ch"
+            return 0
+        fi
+    fi
+    if [[ -n ${OSCAR_UPDATE_CHANNEL:-} ]]; then
+        normalize_channel "$OSCAR_UPDATE_CHANNEL"
+        return 0
+    fi
+    printf 'stable'
+}
+
+set_persisted_channel() {
+    local ch
+    ch=$(validate_channel_arg "${1:-}")
+    local ctrl_dir
+    ctrl_dir=$(resolve_control_dir || fail 'OSCAR state volume not found; initialize OSCAR before persisting channel preference.')
+    install -d -m 0700 -o 10001 -g 10001 "$ctrl_dir" "$ctrl_dir/staged" 2>/dev/null || install -d -m 0700 "$ctrl_dir" "$ctrl_dir/staged"
+    local now_iso tmp
+    now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    tmp="$ctrl_dir/channel.json.tmp.$$"
+    printf '{"channel":"%s","updatedAt":"%s","updatedBy":"cli"}\n' "$ch" "$now_iso" >"$tmp"
+    chown 10001:10001 "$tmp" 2>/dev/null || true
+    chmod 0600 "$tmp"
+    mv -f -- "$tmp" "$ctrl_dir/channel.json"
+    printf '%s' "$ch"
+}
+
 semver_gt() {
-    # Returns 0 if $1 > $2
-    local a=${1%%-*} b=${2%%-*}
-    [[ $a != "$b" ]] || return 1
+    # Returns 0 if $1 > $2 under SemVer 2.0.0 (including numeric prerelease identifiers)
+    local raw_a=${1:-} raw_b=${2:-}
+    local core_a=${raw_a%%-*} core_b=${raw_b%%-*}
+    local pre_a="" pre_b=""
+    [[ $raw_a == *-* ]] && pre_a=${raw_a#*-}
+    [[ $raw_b == *-* ]] && pre_b=${raw_b#*-}
     local IFS=.
-    local -a va=($a) vb=($b)
+    local -a va=($core_a) vb=($core_b)
     local i
     for i in 0 1 2; do
         local na=${va[$i]:-0} nb=${vb[$i]:-0}
         if (( 10#$na > 10#$nb )); then return 0; fi
         if (( 10#$na < 10#$nb )); then return 1; fi
     done
-    return 1
+    if [[ -z $pre_a && -z $pre_b ]]; then return 1; fi
+    if [[ -z $pre_a && -n $pre_b ]]; then return 0; fi
+    if [[ -n $pre_a && -z $pre_b ]]; then return 1; fi
+    local -a pa=($pre_a) pb=($pre_b)
+    local max_len=${#pa[@]}
+    (( ${#pb[@]} < max_len )) && max_len=${#pb[@]}
+    for ((i = 0; i < max_len; i++)); do
+        local ia=${pa[$i]} ib=${pb[$i]}
+        [[ $ia == "$ib" ]] && continue
+        if [[ $ia =~ ^[0-9]+$ && $ib =~ ^[0-9]+$ ]]; then
+            (( 10#$ia > 10#$ib )) && return 0
+            return 1
+        elif [[ $ia =~ ^[0-9]+$ ]]; then
+            return 1
+        elif [[ $ib =~ ^[0-9]+$ ]]; then
+            return 0
+        else
+            [[ $ia > $ib ]] && return 0
+            return 1
+        fi
+    done
+    (( ${#pa[@]} > ${#pb[@]} ))
 }
 
 available_disk_gib() {
@@ -110,7 +194,7 @@ resolve_control_dir() {
     if command -v docker >/dev/null 2>&1 && docker volume inspect "$prod_state_volume" >/dev/null 2>&1; then
         local mp
         mp=$(docker volume inspect --format '{{.Mountpoint}}' "$prod_state_volume" 2>/dev/null || true)
-        if [[ -n $mp && -d $mp ]]; then
+        if [[ -n $mp && -d $mp && -f "$mp/config.json" ]]; then
             printf '%s/.moduledata/update-control' "$mp"
             return 0
         fi
@@ -225,73 +309,104 @@ write_bridge_status() {
 }
 
 discover_latest_github_release() {
+    local channel
+    channel=$(normalize_channel "${1:-$(get_persisted_channel)}")
     assert_allowed_github_origin
     command -v curl >/dev/null 2>&1 || fail 'curl is required for GitHub release checks.'
 
     discovered_version=""
     discovered_sha256=""
     discovered_url=""
+    discovered_channel="$channel"
+    discovered_prerelease=false
 
-    local headers loc
+    local stable_version="" headers loc
     headers=$(curl -sI --connect-timeout 8 --max-time 15 \
-        -A "OSCAR-SystemUpdater/3.11" \
+        -A "OSCAR-SystemUpdater/4.0" \
         "${github_base}/releases/latest" 2>/dev/null || true)
     loc=$(printf '%s\n' "$headers" | awk 'tolower($1) == "location:" { sub(/^[^:]+:[[:space:]]*/, ""); gsub(/\r/, ""); print; exit }')
     if [[ -z $loc ]]; then
         headers=$(curl -sD - -o /dev/null --connect-timeout 8 --max-time 15 \
-            -A "OSCAR-SystemUpdater/3.11" \
+            -A "OSCAR-SystemUpdater/4.0" \
             "${github_base}/releases/latest" 2>/dev/null || true)
         loc=$(printf '%s\n' "$headers" | awk 'tolower($1) == "location:" { sub(/^[^:]+:[[:space:]]*/, ""); gsub(/\r/, ""); print; exit }')
     fi
     if [[ $loc =~ /releases/tag/v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)([/?#]|$) ]]; then
-        discovered_version=${BASH_REMATCH[1]}
+        stable_version=${BASH_REMATCH[1]}
     fi
 
-    if [[ -z $discovered_version ]]; then
-        local atom
+    if [[ $channel == dev ]]; then
+        local atom cand best=""
         atom=$(curl -fsSL --connect-timeout 8 --max-time 15 \
-            -A "OSCAR-SystemUpdater/3.11" \
+            -A "OSCAR-SystemUpdater/4.0" \
             "${github_base}/releases.atom" 2>/dev/null || true)
-        discovered_version=$(printf '%s\n' "$atom" | sed -n 's|.*/releases/tag/v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)["/?<].*|\1|p' | head -n 1)
+        while IFS= read -r cand; do
+            [[ $cand =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || continue
+            if [[ -z $best ]] || semver_gt "$cand" "$best"; then
+                best=$cand
+            fi
+        done < <(printf '%s\n' "$atom" | grep -Eo '/releases/tag/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | sed 's|^/releases/tag/v||' | sort -u)
+        if [[ -n $best && ( -z $stable_version || ! $(semver_gt "$stable_version" "$best" && echo 1 || echo "") ) ]]; then
+            discovered_version=$best
+        elif [[ -n $stable_version ]]; then
+            discovered_version=$stable_version
+        fi
+    else
+        discovered_version=$stable_version
+        if [[ -z $discovered_version ]]; then
+            local atom
+            atom=$(curl -fsSL --connect-timeout 8 --max-time 15 \
+                -A "OSCAR-SystemUpdater/4.0" \
+                "${github_base}/releases.atom" 2>/dev/null || true)
+            discovered_version=$(printf '%s\n' "$atom" | sed -n 's|.*/releases/tag/v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)["/?<].*|\1|p' | head -n 1)
+        fi
     fi
 
     [[ -n $discovered_version ]] || fail "Unable to reach GitHub Releases at ${github_base} (host may be offline; use --from-zip or GUI Offline Bundle Upload)."
-    validate_semver_311 "$discovered_version"
+    validate_semver_format "$discovered_version"
+    [[ $discovered_version == *-* ]] && discovered_prerelease=true
 
     discovered_url="${github_base}/releases/download/v${discovered_version}/oscar-${discovered_version}.zip"
     local sha_raw
     sha_raw=$(curl -fsSL --connect-timeout 8 --max-time 15 \
-        -A "OSCAR-SystemUpdater/3.11" \
+        -A "OSCAR-SystemUpdater/4.0" \
         "${discovered_url}.sha256" 2>/dev/null || true)
     discovered_sha256=$(printf '%s\n' "$sha_raw" | grep -Eo '\b[0-9a-fA-F]{64}\b' | head -n 1 | tr 'A-F' 'a-f' || true)
 }
 
 do_check() {
-    local json_mode=false
+    local json_mode=false channel=""
     while (($#)); do
         case "$1" in
             --json) json_mode=true ;;
+            --channel) shift; channel=$(validate_channel_arg "${1:-}") ;;
             *) fail "Unknown check option: $1" ;;
         esac
         shift
     done
+    [[ -n $channel ]] || channel=$(get_persisted_channel)
     local cur_ver update_avail=false
     cur_ver=$(oscar_version)
-    discover_latest_github_release
+    discover_latest_github_release "$channel"
     if semver_gt "$discovered_version" "$cur_ver"; then
         update_avail=true
     fi
     if $json_mode; then
-        printf '{"currentVersion":"%s","latestVersion":"%s","updateAvailable":%s,"requiresGitHubLogin":false,"downloadUrl":"%s","expectedSha256":"%s"}\n' \
-            "$(json_escape "$cur_ver")" "$(json_escape "$discovered_version")" "$update_avail" "$(json_escape "$discovered_url")" "$(json_escape "$discovered_sha256")"
+        printf '{"currentVersion":"%s","channel":"%s","isPrerelease":%s,"latestVersion":"%s","updateAvailable":%s,"requiresGitHubLogin":false,"downloadUrl":"%s","expectedSha256":"%s"}\n' \
+            "$(json_escape "$cur_ver")" "$(json_escape "$discovered_channel")" "$discovered_prerelease" "$(json_escape "$discovered_version")" "$update_avail" "$(json_escape "$discovered_url")" "$(json_escape "$discovered_sha256")"
         return 0
     fi
     printf 'Current installed version: %s\n' "$cur_ver"
+    printf 'Release channel:           %s\n' "$discovered_channel"
     printf 'Latest GitHub release:     %s (zero GitHub login required)\n' "$discovered_version"
     [[ -z $discovered_sha256 ]] || printf 'Expected SHA-256:          %s\n' "$discovered_sha256"
     if $update_avail; then
         printf 'Status:                    UPDATE AVAILABLE (%s -> %s)\n' "$cur_ver" "$discovered_version"
-        printf 'Apply upgrade:             sudo bash oscar.sh update apply\n'
+        if [[ $discovered_channel == dev ]]; then
+            printf 'Apply upgrade:             sudo bash oscar.sh update apply --channel dev\n'
+        else
+            printf 'Apply upgrade:             sudo bash oscar.sh update apply\n'
+        fi
     else
         printf 'Status:                    UP TO DATE\n'
     fi
@@ -329,7 +444,7 @@ copy_deployment_state_into_target() {
         install -d -m 0755 "$dst_dir/tls"
         cp -pf "$src_dir/tls/"* "$dst_dir/tls/" 2>/dev/null || true
     fi
-    for receipt in .oscar-init-state .oscar-volume-adoption; do
+    for receipt in .oscar-init-state; do
         if [[ -f "$src_dir/$receipt" && ! -L "$src_dir/$receipt" ]]; then
             cp -pf "$src_dir/$receipt" "$dst_dir/$receipt"
         fi
@@ -354,7 +469,8 @@ verify_local_https_ready() {
 }
 
 perform_upgrade() {
-    local target_ver=${1:-} zip_source=${2:-} expected_sha=${3:-} backup_first=${4:-false} req_id=${5:-cli} action_name=${6:-upgrade}
+    local target_ver=${1:-} zip_source=${2:-} expected_sha=${3:-} backup_first=${4:-false} req_id=${5:-cli} action_name=${6:-upgrade} channel=${7:-}
+    [[ -n $channel ]] || channel=$(get_persisted_channel)
     require_root
     [[ -f "$script_dir/.env" ]] || fail 'Current OSCAR directory is not initialized (.env not found).'
     command -v unzip >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || fail 'unzip or python3 is required to extract OSCAR release archives.'
@@ -370,15 +486,18 @@ perform_upgrade() {
         write_bridge_status "RUNNING" "CHECKING" 10 "$target_ver" "$req_id" "$action_name" "Checking GitHub Releases (no login required)..." "$log_file"
         assert_allowed_github_origin
         if [[ -z $target_ver ]]; then
-            discover_latest_github_release
+            discover_latest_github_release "$channel"
             target_ver=$discovered_version
             [[ -n $expected_sha ]] || expected_sha=$discovered_sha256
-        else
-            validate_semver_311 "$target_ver"
-            if [[ -z $expected_sha ]]; then
-                local sha_url="${github_base}/releases/download/v${target_ver}/oscar-${target_ver}.zip.sha256"
-                expected_sha=$(curl -fsSL --connect-timeout 8 --max-time 15 -A "OSCAR-SystemUpdater/3.11" "$sha_url" 2>>"$log_file" | grep -Eo '\b[0-9a-fA-F]{64}\b' | head -n 1 | tr 'A-F' 'a-f' || true)
-            fi
+        fi
+        if ! is_semver_40 "$target_ver"; then
+            write_bridge_status "FAILED" "FAILED" 0 "$target_ver" "$req_id" "$action_name" "In-place system update requires OSCAR 4.0.0 or newer (received ${target_ver})." "$log_file"
+            rm -rf -- "$work_tmp"
+            fail "In-place system update requires OSCAR 4.0.0 or newer (received $target_ver)."
+        fi
+        if [[ -z $expected_sha ]]; then
+            local sha_url="${github_base}/releases/download/v${target_ver}/oscar-${target_ver}.zip.sha256"
+            expected_sha=$(curl -fsSL --connect-timeout 8 --max-time 15 -A "OSCAR-SystemUpdater/4.0" "$sha_url" 2>>"$log_file" | grep -Eo '\b[0-9a-fA-F]{64}\b' | head -n 1 | tr 'A-F' 'a-f' || true)
         fi
         [[ -n $expected_sha ]] || {
             write_bridge_status "FAILED" "FAILED" 0 "$target_ver" "$req_id" "$action_name" "Release SHA-256 checksum file not found for v${target_ver}." "$log_file"
@@ -404,7 +523,11 @@ PY
 )
             fi
         fi
-        validate_semver_311 "$target_ver"
+        if ! is_semver_40 "$target_ver"; then
+            write_bridge_status "FAILED" "FAILED" 0 "$target_ver" "$req_id" "$action_name" "In-place system update requires OSCAR 4.0.0 or newer (received ${target_ver})." "$log_file"
+            rm -rf -- "$work_tmp"
+            fail "In-place system update requires OSCAR 4.0.0 or newer (received $target_ver)."
+        fi
     fi
 
     assert_free_disk "$script_dir"
@@ -431,7 +554,7 @@ PY
         local dl_url="${github_base}/releases/download/v${target_ver}/oscar-${target_ver}.zip"
         downloaded_zip="$work_tmp/oscar-${target_ver}.zip"
         write_bridge_status "RUNNING" "DOWNLOADING" 38 "$target_ver" "$req_id" "$action_name" "Downloading oscar-${target_ver}.zip from GitHub Releases..." "$log_file"
-        if ! curl -fL --retry 2 --connect-timeout 15 -A "OSCAR-SystemUpdater/3.11" -o "$downloaded_zip" "$dl_url" >>"$log_file" 2>&1; then
+        if ! curl -fL --retry 2 --connect-timeout 15 -A "OSCAR-SystemUpdater/4.0" -o "$downloaded_zip" "$dl_url" >>"$log_file" 2>&1; then
             write_bridge_status "FAILED" "FAILED" 0 "$target_ver" "$req_id" "$action_name" "Failed downloading oscar-${target_ver}.zip from GitHub Releases." "$log_file"
             rm -rf -- "$work_tmp"
             fail "Download failed for $dl_url"
@@ -552,10 +675,11 @@ PY
 }
 
 do_apply_cli() {
-    local target_ver="" from_zip="" use_staged=false expected_sha="" backup_first=false
+    local target_ver="" from_zip="" use_staged=false expected_sha="" backup_first=false channel=""
     while (($#)); do
         case "$1" in
             --version) shift; target_ver=${1:-} ;;
+            --channel) shift; channel=$(validate_channel_arg "${1:-}") ;;
             --from-zip) shift; from_zip=${1:-} ;;
             --staged) use_staged=true ;;
             --sha256) shift; expected_sha=${1:-} ;;
@@ -574,7 +698,19 @@ do_apply_cli() {
             expected_sha=$(awk '{print $1; exit}' "${from_zip}.sha256")
         fi
     fi
-    perform_upgrade "$target_ver" "$from_zip" "$expected_sha" "$backup_first" "cli-$(date +%s)" "cli-upgrade"
+    perform_upgrade "$target_ver" "$from_zip" "$expected_sha" "$backup_first" "cli-$(date +%s)" "cli-upgrade" "$channel"
+}
+
+do_channel() {
+    local target_ch=${1:-}
+    if [[ -z $target_ch ]]; then
+        printf '%s\n' "$(get_persisted_channel)"
+        return 0
+    fi
+    require_root
+    local saved
+    saved=$(set_persisted_channel "$target_ch")
+    printf 'OSCAR release channel set to: %s\n' "$saved"
 }
 
 do_status() {
@@ -586,16 +722,18 @@ do_status() {
         cat "$ctrl_dir/status.json"
         return 0
     fi
-    local cur_ver bridge="DISABLED"
+    local cur_ver bridge="DISABLED" ch
     cur_ver=$(oscar_version)
+    ch=$(get_persisted_channel)
     is_bridge_enabled && bridge="ACTIVE"
     if $json_mode; then
-        printf '{"currentVersion":"%s","agentActive":%s,"releaseDir":"%s","availableDiskGib":%s}\n' \
-            "$(json_escape "$cur_ver")" "$([[ $bridge == ACTIVE ]] && echo true || echo false)" "$(json_escape "$script_dir")" "$(available_disk_gib "$script_dir")"
+        printf '{"currentVersion":"%s","releaseChannel":"%s","agentActive":%s,"releaseDir":"%s","availableDiskGib":%s}\n' \
+            "$(json_escape "$cur_ver")" "$(json_escape "$ch")" "$([[ $bridge == ACTIVE ]] && echo true || echo false)" "$(json_escape "$script_dir")" "$(available_disk_gib "$script_dir")"
         return 0
     fi
     printf 'OSCAR System Update Status\n'
     printf '  Installed Version: %s\n' "$cur_ver"
+    printf '  Release Channel:   %s\n' "$ch"
     printf '  Release Directory: %s\n' "$script_dir"
     printf '  GUI Update Agent:  %s\n' "$bridge"
     printf '  Free Disk Space:   %s GiB\n' "$(available_disk_gib "$script_dir")"
@@ -747,8 +885,9 @@ poll_bridge() {
 usage() {
     cat <<'EOF'
 Usage:
-  bash oscar.sh update check [--json]
-  sudo bash oscar.sh update apply [--version X.Y.Z] [--from-zip FILE | --staged] [--sha256 HEX] [--backup-first]
+  bash oscar.sh update check [--channel stable|dev] [--json]
+  sudo bash oscar.sh update apply [--channel stable|dev] [--version X.Y.Z] [--from-zip FILE | --staged] [--sha256 HEX] [--backup-first]
+  sudo bash oscar.sh update channel [stable|dev]
   bash oscar.sh update status [--json]
   sudo bash oscar.sh update enable-ui-bridge | disable-ui-bridge
 EOF
@@ -763,6 +902,9 @@ case "$subcmd" in
         ;;
     apply|upgrade)
         do_apply_cli "$@"
+        ;;
+    channel)
+        do_channel "$@"
         ;;
     status)
         do_status "$@"

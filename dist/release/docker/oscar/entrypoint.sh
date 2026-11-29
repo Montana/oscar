@@ -148,8 +148,7 @@ if [ "${OSCAR_SANDBOX_MODE:-false}" = "true" ]; then
     fi
     awk '
         /"objClass": "org.sensorhub.impl.datastore.postgis.archive.TieredArchiveConfig"/ { in_archive = 1 }
-        in_archive && /"enabled": true/ { sub(/"enabled": true/, "\"enabled\": false") }
-        in_archive && /"storageMode": "PARQUET_PRIMARY"/ { sub(/"storageMode": "PARQUET_PRIMARY"/, "\"storageMode\": \"HOT_RETENTION\""); in_archive = 0 }
+        in_archive && /"enabled": true/ { sub(/"enabled": true/, "\"enabled\": false"); in_archive = 0 }
         /"deploymentName": "OSCAR / && !/\(Training Sandbox\)/ {
             if (sub(/",[ \t]*$/, " (Training Sandbox)\",") == 0) {
                 sub(/"[ \t]*$/, " (Training Sandbox)\"")
@@ -178,6 +177,7 @@ fi
 # cannot be redirected to /tmp and user-controlled data cannot enter the executable mount.
 # shellcheck disable=SC2086
 exec java ${JAVA_OPTS:-} \
+    --enable-native-access=ALL-UNNAMED \
     -Duser.timezone="${TZ:-UTC}" \
     -Djava.io.tmpdir="${NATIVE_TMP_DIR}" \
     -Dorg.bytedeco.javacpp.cachedir="${NATIVE_TMP_DIR}/javacpp" \

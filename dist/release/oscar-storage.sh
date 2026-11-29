@@ -19,7 +19,7 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
     fail "OSCAR storage launcher must be a regular, non-symlink file: $script_path"
 require_supported_storage_host() {
     [[ $(uname -s) != Darwin ]] ||
-        fail 'OSCAR 3.11.0 storage administration is not supported on macOS Docker Desktop; use Ubuntu 24.04 or Windows.'
+        fail 'OSCAR 4.0 storage administration is not supported on macOS Docker Desktop; use Ubuntu 24.04/26.04 LTS or Windows.'
 }
 heading() { printf '\n== %s ==\n' "$*"; }
 compose() {
@@ -148,41 +148,15 @@ volume_deployment_label() {
     printf '%s' "$label"
 }
 
-adoption_receipt_value() {
-    local name=$1 receipt="$script_dir/.oscar-volume-adoption"
-    [[ -f $receipt && ! -L $receipt ]] || return 0
-    awk -F= -v name="$name" '$1 == name { print substr($0, index($0, "=") + 1); exit }' "$receipt"
-}
-
-valid_volume_adoption_receipt() {
-    local deployment_id=$1 receipt="$script_dir/.oscar-volume-adoption" state_created postgres_created
-    [[ -f $receipt && ! -L $receipt ]] || return 1
-    [[ $(wc -l <"$receipt" | tr -d '[:space:]') == 6 &&
-       $(grep -Fxc 'format=oscar-volume-adoption' "$receipt") == 1 &&
-       $(grep -Fxc 'version=1' "$receipt") == 1 &&
-       $(grep -Ec '^deployment_id=' "$receipt") == 1 &&
-       $(grep -Ec '^oscar_state_created_at=' "$receipt") == 1 &&
-       $(grep -Ec '^postgres_data_created_at=' "$receipt") == 1 &&
-       $(grep -Ec '^adopted_at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "$receipt") == 1 &&
-       $(adoption_receipt_value deployment_id) == "$deployment_id" ]] || return 1
-    state_created=$(docker volume inspect --format '{{.CreatedAt}}' oscar_oscar_state 2>/dev/null || true)
-    postgres_created=$(docker volume inspect --format '{{.CreatedAt}}' oscar_postgres_data 2>/dev/null || true)
-    [[ -n $state_created && -n $postgres_created &&
-       $(adoption_receipt_value oscar_state_created_at) == "$state_created" &&
-       $(adoption_receipt_value postgres_data_created_at) == "$postgres_created" ]]
-}
-
 assert_deployment_volume_ownership() {
     local deployment_id state_label postgres_label
     deployment_id=$(env_value OSCAR_DEPLOYMENT_ID '')
-    valid_deployment_id "$deployment_id" || fail 'OSCAR_DEPLOYMENT_ID is missing or invalid; run the release upgrade ownership preflight before storage administration.'
+    valid_deployment_id "$deployment_id" || fail 'OSCAR_DEPLOYMENT_ID is missing or invalid; run the release initialization or upgrade preflight before storage administration.'
     docker volume inspect oscar_oscar_state >/dev/null 2>&1 || fail 'Required Docker volume is missing: oscar_oscar_state.'
     docker volume inspect oscar_postgres_data >/dev/null 2>&1 || fail 'Required Docker volume is missing: oscar_postgres_data.'
     state_label=$(volume_deployment_label oscar_oscar_state)
     postgres_label=$(volume_deployment_label oscar_postgres_data)
     if [[ $state_label == "$deployment_id" && $postgres_label == "$deployment_id" ]]; then return 0; fi
-    if [[ $state_label == "$postgres_label" && ( -z $state_label || $state_label == uninitialized ) ]] &&
-       valid_volume_adoption_receipt "$deployment_id"; then return 0; fi
     fail 'OSCAR named volumes do not match this deployment identity. No storage operation was performed.'
 }
 
@@ -423,18 +397,15 @@ write_storage_root_identity() {
 }
 
 claim_storage_root() {
-    local root=$1 kind=$2 allow_adoption=$3 marker="$1/.oscar-storage-root"
+    local root=$1 kind=$2 marker="$1/.oscar-storage-root"
     if [[ -e $marker || -L $marker ]]; then
         assert_storage_root_identity "$root" "$kind"
         return
     fi
     if [[ -n $(find "$root" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
-        $allow_adoption || fail "Nonempty $kind storage root is unclaimed. Re-run setup with the explicit legacy-storage-root adoption option after verifying this path: $root"
-        write_storage_root_identity "$root" "$kind" explicit-existing
-        printf 'Adopted existing %s storage root for this deployment: %s\n' "$kind" "$root"
-    else
-        write_storage_root_identity "$root" "$kind" new
+        fail "Nonempty $kind storage root is unclaimed and has no .oscar-storage-root identity marker: $root"
     fi
+    write_storage_root_identity "$root" "$kind" new
 }
 
 validate_offline_backup_directory() {
@@ -1494,14 +1465,11 @@ audit_archive_filesystem() (
 
 prepare_storage_directories() {
     require_admin
-    local allow_adoption=false mode root kind marker specification
+    local mode root kind marker specification
     local -a roots
-    while (($#)); do
-        case $1 in
-            --adopt-existing) allow_adoption=true; shift ;;
-            *) fail "Unknown prepare-directories option: $1" ;;
-        esac
-    done
+    if (($#)); then
+        fail "Unknown prepare-directories option: $1"
+    fi
     mode=$(configured_backup_mode)
     validate_storage_path_shape OSCAR_ARCHIVE_DIR "$archive_dir"
     assert_safe_creatable_directory_path "$archive_dir"
@@ -1516,72 +1484,520 @@ prepare_storage_directories() {
     else
         validate_archive_directory
     fi
-    # Reject every unsafe/foreign root before changing ownership or mode on any
-    # path. This keeps a mistaken path or swapped volume from being mutated by
-    # an adoption attempt.
+    # Reject every unsafe, foreign, or unclaimed nonempty root before changing
+    # ownership or mode on any path.
     for specification in "${roots[@]}"; do
         IFS='|' read -r root kind <<<"$specification"
         marker="$root/.oscar-storage-root"
         if [[ -e $marker || -L $marker ]]; then
             assert_storage_root_identity "$root" "$kind"
         elif [[ -n $(find "$root" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
-            $allow_adoption || fail "Nonempty $kind storage root is unclaimed. Re-run setup with the explicit legacy-storage-root adoption option after verifying this path: $root"
+            fail "Nonempty $kind storage root is unclaimed and has no .oscar-storage-root identity marker: $root"
         fi
     done
     # The release images use stable numeric IDs (OSCAR 10001, PostgreSQL 999).
     # Backup payloads include operational data. Only root may traverse the backup tree.
     chown 0:10001 "$archive_dir"
     chmod 1770 "$archive_dir"
-    claim_storage_root "$archive_dir" archive "$allow_adoption"
+    claim_storage_root "$archive_dir" archive
     if [[ $mode == single ]]; then
         chown 0:0 "$backup_dir"
         chmod 0700 "$backup_dir"
-        claim_storage_root "$backup_dir" backup "$allow_adoption"
+        claim_storage_root "$backup_dir" backup
         assert_storage_root_identities
     else
         assert_archive_root_identity
     fi
 }
 
+postgres_image_major_version() {
+    local image=$1 major
+    major=$(docker image inspect "$image" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null |
+        awk -F= '$1 == "PG_MAJOR" { print $2; exit }' | tr -d '\r[:space:]')
+    [[ $major =~ ^[1-9][0-9]*$ ]] || return 1
+    printf '%s' "$major"
+}
+
+postgres_container_major_version() {
+    local container=$1 major
+    # Inspect the container's own Config.Env rather than its .Image manifest:
+    # under Docker 29+ containerd image store, a same-tag rebuild can GC the
+    # old image manifest while the existing container is still running/stopped.
+    major=$(docker inspect "$container" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null |
+        awk -F= '$1 == "PG_MAJOR" { print $2; exit }' | tr -d '\r[:space:]')
+    [[ $major =~ ^[1-9][0-9]*$ ]] || return 1
+    printf '%s' "$major"
+}
+
+postgres_volume_major_version() {
+    local helper_image=$1 volume=${2:-oscar_postgres_data} version
+    version=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --user 999:999 --entrypoint sh --volume "$volume:/var/lib/postgresql:ro" "$helper_image" -eu -c '
+            if [ -f /var/lib/postgresql/PG_VERSION ]; then
+                printf "LEGACY_FLAT_LAYOUT"
+                exit 0
+            fi
+            found=""
+            count=0
+            for ver_file in /var/lib/postgresql/[0-9]*/docker/PG_VERSION; do
+                [ -f "$ver_file" ] || continue
+                dir_major=${ver_file#/var/lib/postgresql/}
+                dir_major=${dir_major%%/docker/PG_VERSION}
+                file_major=$(tr -d "[:space:]" <"$ver_file")
+                if [ "$dir_major" != "$file_major" ]; then
+                    printf "MISMATCH:%s:%s" "$dir_major" "$file_major"
+                    exit 0
+                fi
+                found=$file_major
+                count=$((count + 1))
+            done
+            if [ "$count" -gt 1 ]; then
+                printf "MULTIPLE_CLUSTERS"
+            elif [ "$count" -eq 1 ]; then
+                printf "%s" "$found"
+            else
+                for rb in /var/lib/postgresql/.oscar-rollback-[0-9]*/docker/PG_VERSION; do
+                    [ -f "$rb" ] || continue
+                    rb_major=$(tr -d "[:space:]" <"$rb")
+                    printf "INTERRUPTED_UPGRADE:%s" "$rb_major"
+                    exit 0
+                done
+            fi
+        ')
+    printf '%s' "$version"
+}
+
+find_local_postgres_image_for_major() {
+    local wanted_major=$1 id ref candidate_major has_postgis fallback=''
+    while IFS='|' read -r id ref; do
+        [[ -n $id ]] || continue
+        candidate_major=$(postgres_image_major_version "$id" || true)
+        [[ $candidate_major == "$wanted_major" ]] || continue
+        has_postgis=$(docker image inspect "$id" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null |
+            awk -F= '$1 == "POSTGIS_MAJOR" && $2 != "" { found=1 } END { print found+0 }')
+        [[ $has_postgis == 1 ]] || continue
+        case $ref in
+            oscar-postgis:*|*/oscar-postgis:*) printf '%s' "$id"; return 0 ;;
+            postgis/postgis:*|*/postgis/postgis:*) [[ -n $fallback ]] || fallback=$id ;;
+            *) [[ -n $fallback ]] || fallback=$id ;;
+        esac
+    done < <(docker image ls --no-trunc --format '{{.ID}}|{{.Repository}}:{{.Tag}}' 2>/dev/null)
+    [[ -n $fallback ]] || return 1
+    printf '%s' "$fallback"
+}
+
+rollback_side_by_side_postgres_upgrade() {
+    local target_major=$1 expected_source_major=$2 helper_image=$3 data_vol=${4:-oscar_postgres_data}
+    printf 'Rolling back side-by-side PostgreSQL %s -> %s upgrade (instant zero-copy rename restore of PG %s)...\n' \
+        "$expected_source_major" "$target_major" "$expected_source_major" >&2
+    docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --user 999:999 --entrypoint sh \
+        --volume "$data_vol:/var/lib/postgresql" \
+        "$helper_image" -eu -c '
+            target_major=$1
+            source_major=$2
+            rm -rf -- "/var/lib/postgresql/$target_major"
+            if [ -d "/var/lib/postgresql/.oscar-rollback-$source_major" ] && [ ! -e "/var/lib/postgresql/$source_major" ]; then
+                mv -- "/var/lib/postgresql/.oscar-rollback-$source_major" "/var/lib/postgresql/$source_major"
+            fi
+            sync -f /var/lib/postgresql 2>/dev/null || sync
+            src_dir="/var/lib/postgresql/$source_major/docker"
+            [ -f "$src_dir/PG_VERSION" ] && [ -f "$src_dir/global/pg_control" ] || {
+                echo "Source PostgreSQL cluster directory is incomplete after rollback: $src_dir" >&2
+                exit 1
+            }
+            actual=$(tr -d "[:space:]" <"$src_dir/PG_VERSION")
+            [ "$actual" = "$source_major" ] || {
+                echo "Source PG_VERSION ($actual) does not match expected ($source_major) after rollback." >&2
+                exit 1
+            }
+        ' rollback-pg "$target_major" "$expected_source_major"
+    printf 'Zero-copy rollback complete: %s retains untouched PostgreSQL %s cluster.\n' "$data_vol" "$expected_source_major" >&2
+}
+
+remove_superseded_postgres_major_dir() {
+    local old_major=$1 expected_target_major=$2 helper_image=$3 data_vol=${4:-oscar_postgres_data}
+    docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --user 999:999 --entrypoint sh \
+        --volume "$data_vol:/var/lib/postgresql" \
+        "$helper_image" -eu -c '
+            old_major=$1
+            target_major=$2
+            [ "$old_major" != "$target_major" ] || exit 1
+            tgt_ver="/var/lib/postgresql/$target_major/docker/PG_VERSION"
+            [ -f "$tgt_ver" ] && [ "$(tr -d "[:space:]" <"$tgt_ver")" = "$target_major" ] || {
+                echo "Refusing to remove superseded PG $old_major: target PG $target_major is not verified." >&2
+                exit 1
+            }
+            rm -rf -- "/var/lib/postgresql/.oscar-rollback-$old_major" "/var/lib/postgresql/$old_major"
+            sync -f /var/lib/postgresql 2>/dev/null || sync
+        ' cleanup-old-pg "$old_major" "$expected_target_major"
+}
+
+wait_postgres_container_ready() {
+    local container=$1 bootstrap_pw_file=$2 require_marker=${3:-false} attempt first_start second_start
+    for attempt in $(seq 1 90); do
+        if [[ $(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true) != true ]]; then
+            docker logs --tail 40 "$container" >&2 || true
+            return 1
+        fi
+        if [[ $require_marker == true ]]; then
+            docker exec "$container" sh -eu -c 'test -f "${PGDATA:?PGDATA is required}/.oscar-data-checksum-init"' >/dev/null 2>&1 || {
+                sleep 1
+                continue
+            }
+        fi
+        if docker exec "$container" pg_isready --host=127.0.0.1 --port=5432 --username=oscar_bootstrap --dbname=gis >/dev/null 2>&1; then
+            first_start=$(docker exec "$container" sh -eu -c '
+                PGPASSWORD=$(head -n 1 /run/secrets/postgres_bootstrap_password | tr -d "\r\n")
+                export PGPASSWORD
+                psql --set=ON_ERROR_STOP=1 --quiet --tuples-only --no-align \
+                    --host=127.0.0.1 --port=5432 --username=oscar_bootstrap --dbname=gis \
+                    --command "SELECT pg_postmaster_start_time();"
+            ' 2>/dev/null || true)
+            if [[ -n $first_start ]]; then
+                if [[ $require_marker != true ]]; then
+                    return 0
+                fi
+                sleep 2
+                second_start=$(docker exec "$container" sh -eu -c '
+                    PGPASSWORD=$(head -n 1 /run/secrets/postgres_bootstrap_password | tr -d "\r\n")
+                    export PGPASSWORD
+                    psql --set=ON_ERROR_STOP=1 --quiet --tuples-only --no-align \
+                        --host=127.0.0.1 --port=5432 --username=oscar_bootstrap --dbname=gis \
+                        --command "SELECT pg_postmaster_start_time();"
+                ' 2>/dev/null || true)
+                if [[ -n $second_start && $first_start == "$second_start" ]]; then
+                    return 0
+                fi
+            fi
+        fi
+        sleep 1
+    done
+    docker logs --tail 40 "$container" >&2 || true
+    return 1
+}
+
+pg_upgrade_stage_volume=''
+pg_upgrade_source_major=''
+pg_upgrade_target_major=''
+pg_upgrade_active_target_cid=''
+pg_upgrade_active_ephemeral_source_cid=''
+pg_upgrade_active_source_cid=''
+pg_upgrade_active_source_was_running=false
+pg_upgrade_active_rollback_armed=false
+pg_upgrade_active_image=''
+pg_upgrade_active_stage_vol=''
+pg_upgrade_active_cluster_major=''
+pg_upgrade_active_target_major=''
+pg_upgrade_active_data_vol='oscar_postgres_data'
+
+cleanup_pg_upgrade_on_exit() {
+    local status=$?
+    if ((status != 0)); then
+        [[ -z $pg_upgrade_active_target_cid ]] || docker rm -f "$pg_upgrade_active_target_cid" >/dev/null 2>&1 || true
+        [[ -z $pg_upgrade_active_ephemeral_source_cid ]] || docker rm -f "$pg_upgrade_active_ephemeral_source_cid" >/dev/null 2>&1 || true
+        if [[ $pg_upgrade_active_rollback_armed == true && -n $pg_upgrade_active_target_major && -n $pg_upgrade_active_image && -n $pg_upgrade_active_cluster_major ]]; then
+            rollback_side_by_side_postgres_upgrade \
+                "$pg_upgrade_active_target_major" "$pg_upgrade_active_cluster_major" \
+                "$pg_upgrade_active_image" "${pg_upgrade_active_data_vol:-oscar_postgres_data}" || true
+            if [[ $pg_upgrade_active_source_was_running == true && -n $pg_upgrade_active_source_cid && -z $pg_upgrade_active_ephemeral_source_cid ]]; then
+                docker start "$pg_upgrade_active_source_cid" >/dev/null 2>&1 || true
+            fi
+        fi
+        [[ -z $pg_upgrade_active_stage_vol ]] || docker volume rm -f "$pg_upgrade_active_stage_vol" >/dev/null 2>&1 || true
+    fi
+    return "$status"
+}
+
+upgrade_postgres_major_if_needed() {
+    local pg_image target_major cluster_major source_cid='' source_image='' source_was_running=false
+    local ephemeral_source_cid='' target_cid='' ts stage_vol
+    local bootstrap_pw_file="$script_dir/secrets/postgres-bootstrap-password.txt"
+    local app_pw_file="$script_dir/secrets/oscar-db-password.txt"
+    local data_vol='oscar_postgres_data' compose_project='oscar'
+    if $storage_test_mode; then
+        data_vol=${OSCAR_TEST_PG_DATA_VOLUME:-oscar_postgres_data}
+        compose_project=${OSCAR_TEST_PG_PROJECT:-oscar}
+        [[ -z ${OSCAR_TEST_PG_SECRETS_DIR:-} ]] || {
+            bootstrap_pw_file="$OSCAR_TEST_PG_SECRETS_DIR/postgres-bootstrap-password.txt"
+            app_pw_file="$OSCAR_TEST_PG_SECRETS_DIR/oscar-db-password.txt"
+        }
+    fi
+
+    pg_upgrade_stage_volume=''
+    pg_upgrade_source_major=''
+    pg_upgrade_target_major=''
+    pg_upgrade_active_target_cid=''
+    pg_upgrade_active_ephemeral_source_cid=''
+    pg_upgrade_active_source_cid=''
+    pg_upgrade_active_source_was_running=false
+    pg_upgrade_active_rollback_armed=false
+    pg_upgrade_active_image=''
+    pg_upgrade_active_stage_vol=''
+    pg_upgrade_active_cluster_major=''
+    pg_upgrade_active_target_major=''
+    pg_upgrade_active_data_vol=$data_vol
+
+    pg_image=$(postgres_image)
+    require_local_image "$pg_image"
+    target_major=$(postgres_image_major_version "$pg_image") ||
+        fail "Could not determine PG_MAJOR from target PostGIS image: $pg_image"
+
+    cluster_major=$(postgres_volume_major_version "$pg_image" "$data_vol")
+    if [[ $cluster_major == LEGACY_FLAT_LAYOUT ]]; then
+        fail "PostgreSQL data volume uses a pre-4.0 flat layout (/var/lib/postgresql/PG_VERSION). OSCAR 4.0.0+ requires a clean install ('oscar init') using the native versioned PGDATA layout (/var/lib/postgresql/<major>/docker)."
+    fi
+    if [[ -z $cluster_major ]]; then
+        printf 'PostgreSQL data volume is uninitialized; target PostgreSQL %s will initialize on startup.\n' "$target_major"
+        return 0
+    fi
+    [[ $cluster_major =~ ^[1-9][0-9]*$ ]] ||
+        fail "PostgreSQL data volume contains an invalid or inconsistent versioned cluster layout: $cluster_major"
+
+    if ((cluster_major == target_major)); then
+        printf 'PostgreSQL cluster is already at major version %s; no major-version migration needed.\n' "$target_major"
+        return 0
+    fi
+    if ((cluster_major > target_major)); then
+        fail "PostgreSQL data volume is major version $cluster_major, which is newer than target image major version $target_major. Refusing downgrade."
+    fi
+
+    heading "Upgrading PostgreSQL cluster side-by-side from major version $cluster_major to $target_major (zero-copy rollback-safe)"
+    [[ -s $bootstrap_pw_file ]] || fail "Missing PostgreSQL bootstrap password secret: $bootstrap_pw_file"
+    [[ -s $app_pw_file ]] || fail "Missing OSCAR database password secret: $app_pw_file"
+
+    pg_upgrade_active_image=$pg_image
+    pg_upgrade_active_cluster_major=$cluster_major
+    pg_upgrade_active_target_major=$target_major
+
+    local existing_pg_cid=''
+    existing_pg_cid=$(docker ps -aq \
+        --filter "label=com.docker.compose.project=$compose_project" \
+        --filter label=com.docker.compose.service=postgres \
+        --filter label=com.docker.compose.oneoff=False | head -n 1 || true)
+    if [[ -n $existing_pg_cid ]]; then
+        if [[ $(postgres_container_major_version "$existing_pg_cid" || true) == "$cluster_major" ]]; then
+            source_cid=$existing_pg_cid
+        fi
+    fi
+
+    ts=$(date -u +%Y%m%d%H%M%S)
+    stage_vol="oscar_pg_upgrade_stage_${ts}_$$"
+    target_cid="oscar-pg-upgrade-target-${ts}-$$"
+    pg_upgrade_active_stage_vol=$stage_vol
+    pg_upgrade_active_target_cid=$target_cid
+    trap cleanup_pg_upgrade_on_exit EXIT HUP INT TERM
+
+    if [[ -n $source_cid ]]; then
+        pg_upgrade_active_source_cid=$source_cid
+        if [[ $(docker inspect --format '{{.State.Running}}' "$source_cid" 2>/dev/null || true) == true ]]; then
+            source_was_running=true
+            pg_upgrade_active_source_was_running=true
+            printf 'Using running PostgreSQL %s container (%s) for logical export...\n' "$cluster_major" "${source_cid:0:12}"
+        else
+            printf 'Starting existing PostgreSQL %s container (%s) for logical export...\n' "$cluster_major" "${source_cid:0:12}"
+            docker start "$source_cid" >/dev/null
+        fi
+    else
+        if [[ -n $existing_pg_cid ]] && [[ $(docker inspect --format '{{.State.Running}}' "$existing_pg_cid" 2>/dev/null || true) == true ]]; then
+            docker stop --timeout 60 "$existing_pg_cid" >/dev/null
+        fi
+        docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user 999:999 --entrypoint sh --volume "$data_vol:/var/lib/postgresql:ro" "$pg_image" -eu -c \
+            'if [ -e "/var/lib/postgresql/$1/docker/postmaster.pid" ]; then echo "Refusing to start temporary PostgreSQL engine while postmaster.pid is still present." >&2; exit 1; fi' \
+            pid-check "$cluster_major"
+        source_image=$(find_local_postgres_image_for_major "$cluster_major" || true)
+        [[ -n $source_image ]] ||
+            fail "PostgreSQL data volume is major version $cluster_major, target is $target_major, and neither a PG $cluster_major container nor a local PG $cluster_major PostGIS image is available. Preserve oscar_postgres_data, load or start the prior PG $cluster_major OSCAR release image, and retry upgrade."
+        ephemeral_source_cid="oscar-pg-upgrade-src-${ts}-$$"
+        pg_upgrade_active_ephemeral_source_cid=$ephemeral_source_cid
+        printf 'Starting temporary PostgreSQL %s engine for logical export...\n' "$cluster_major"
+        docker run --detach --name "$ephemeral_source_cid" --network none --read-only \
+            --user 999:999 --cap-drop ALL --security-opt no-new-privileges --shm-size 256m \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev \
+            --tmpfs /var/run/postgresql:rw,noexec,nosuid,nodev,uid=999,gid=999,mode=0770 \
+            --env "PGDATA=/var/lib/postgresql/${cluster_major}/docker" \
+            --volume "$data_vol:/var/lib/postgresql" \
+            --volume "$bootstrap_pw_file:/run/secrets/postgres_bootstrap_password:ro" \
+            "$source_image" postgres -c archive_mode=off >/dev/null
+        source_cid=$ephemeral_source_cid
+    fi
+
+    wait_postgres_container_ready "$source_cid" "$bootstrap_pw_file" false ||
+        fail "Source PostgreSQL $cluster_major engine did not become ready for logical export."
+
+    docker volume create "$stage_vol" >/dev/null
+    # Mount the fresh empty stage volume once at /var/lib/postgresql so Docker's
+    # copy-up automatically inherits postgres:postgres (999:999) mode 0700 with zero root helpers.
+    docker run --rm --network none --read-only --user 999:999 --cap-drop ALL \
+        --security-opt no-new-privileges --entrypoint sh \
+        --volume "$stage_vol:/var/lib/postgresql" \
+        "$pg_image" -eu -c 'find /var/lib/postgresql -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; test -w /var/lib/postgresql'
+
+    # Check filesystem headroom (>= 3x source PGDATA or 1 GiB minimum) before initializing side-by-side target.
+    docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --user 999:999 --entrypoint sh \
+        --volume "$data_vol:/var/lib/postgresql:ro" \
+        --volume "$stage_vol:/stage" \
+        "$pg_image" -eu -c '
+            source_major=$1
+            used_kb=$(du -sk "/var/lib/postgresql/$source_major" | awk "{print \$1}")
+            avail_data_kb=$(df -Pk /var/lib/postgresql | awk "NR==2 {print \$4}")
+            avail_stage_kb=$(df -Pk /stage | awk "NR==2 {print \$4}")
+            avail_kb=$avail_data_kb
+            [ "$avail_stage_kb" -lt "$avail_kb" ] && avail_kb=$avail_stage_kb
+            need_kb=$((used_kb * 3))
+            [ "$need_kb" -lt 1048576 ] && need_kb=1048576
+            if [ "$avail_kb" -lt "$need_kb" ]; then
+                printf "Insufficient free space for side-by-side PostgreSQL upgrade: need %s KiB, available %s KiB.\n" "$need_kb" "$avail_kb" >&2
+                exit 1
+            fi
+            printf "PostgreSQL upgrade space check passed: cluster=%s KiB, required=%s KiB, available=%s KiB.\n" "$used_kb" "$need_kb" "$avail_kb"
+        ' space-check "$cluster_major"
+
+    # Export globals, filtered TOC, exact per-table row counts, and custom-format dump using PG target tools.
+    docker run --rm --network "container:$source_cid" --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --tmpfs /tmp:rw,noexec,nosuid,nodev --user 999:999 \
+        --entrypoint /usr/local/bin/oscar-upgrade-pg-cluster \
+        --volume "$stage_vol:/stage" \
+        --volume "$bootstrap_pw_file:/run/secrets/postgres_bootstrap_password:ro" \
+        "$pg_image" dump "$cluster_major" /stage
+
+    # Cleanly shut down source PG cluster; /var/lib/postgresql/<cluster_major>/docker stays untouched on disk.
+    printf 'Stopping PostgreSQL %s cleanly before initializing side-by-side PostgreSQL %s...\n' "$cluster_major" "$target_major"
+    docker stop --timeout 60 "$source_cid" >/dev/null
+    if [[ -n $ephemeral_source_cid ]]; then
+        docker rm -f "$ephemeral_source_cid" >/dev/null 2>&1 || true
+        ephemeral_source_cid=''
+        pg_upgrade_active_ephemeral_source_cid=''
+    fi
+
+    local running_pg=''
+    running_pg=$(docker ps -q \
+        --filter "label=com.docker.compose.project=$compose_project" \
+        --filter label=com.docker.compose.service=postgres \
+        --filter label=com.docker.compose.oneoff=False || true)
+    [[ -z $running_pg ]] || fail "Refusing to initialize side-by-side PostgreSQL $target_major while source PostgreSQL container is still running: $running_pg"
+
+    # Arm instant zero-copy rollback before creating /var/lib/postgresql/<target_major>.
+    pg_upgrade_active_rollback_armed=true
+
+    printf 'Initializing side-by-side PostgreSQL %s cluster at /var/lib/postgresql/%s/docker (data_checksums=on, scram-sha-256)...\n' \
+        "$target_major" "$target_major"
+    docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --user 999:999 --entrypoint sh \
+        --volume "$data_vol:/var/lib/postgresql" \
+        "$pg_image" -eu -c '
+            source_major=$1
+            target_major=$2
+            [ ! -e "/var/lib/postgresql/$source_major/docker/postmaster.pid" ] || {
+                echo "Refusing to proceed: source postmaster.pid is still present." >&2; exit 1
+            }
+            [ -f "/var/lib/postgresql/$source_major/docker/PG_VERSION" ] &&
+            [ "$(tr -d "[:space:]" <"/var/lib/postgresql/$source_major/docker/PG_VERSION")" = "$source_major" ] || {
+                echo "Source PostgreSQL cluster PG_VERSION verification failed." >&2; exit 1
+            }
+            rm -rf -- "/var/lib/postgresql/$target_major" "/var/lib/postgresql/.oscar-rollback-$source_major"
+            mv -- "/var/lib/postgresql/$source_major" "/var/lib/postgresql/.oscar-rollback-$source_major"
+            install -d -m 0700 "/var/lib/postgresql/$target_major" "/var/lib/postgresql/$target_major/docker"
+            sync -f /var/lib/postgresql 2>/dev/null || sync
+        ' prepare-target "$cluster_major" "$target_major"
+
+    docker run --detach --name "$target_cid" --network none --read-only \
+        --user 999:999 --cap-drop ALL --security-opt no-new-privileges --shm-size 256m \
+        --tmpfs /tmp:rw,noexec,nosuid,nodev \
+        --tmpfs /var/run/postgresql:rw,noexec,nosuid,nodev,uid=999,gid=999,mode=0770 \
+        --env "PGDATA=/var/lib/postgresql/${target_major}/docker" \
+        --env POSTGRES_DB=gis \
+        --env POSTGRES_USER=oscar_bootstrap \
+        --env POSTGRES_PASSWORD_FILE=/run/secrets/postgres_bootstrap_password \
+        --env OSCAR_DB_PASSWORD_FILE=/run/secrets/oscar_db_password \
+        --env POSTGRES_INITDB_ARGS='--data-checksums --auth-local=scram-sha-256 --auth-host=scram-sha-256 -c max_parallel_workers_per_gather=0 -c max_parallel_workers=0' \
+        --volume "$data_vol:/var/lib/postgresql" \
+        --volume "$bootstrap_pw_file:/run/secrets/postgres_bootstrap_password:ro" \
+        --volume "$app_pw_file:/run/secrets/oscar_db_password:ro" \
+        "$pg_image" postgres \
+            -c password_encryption=scram-sha-256 \
+            -c max_connections=100 \
+            -c shared_buffers=512MB \
+            -c max_wal_size=4GB \
+            -c archive_mode=off \
+            -c shared_preload_libraries=pg_stat_statements >/dev/null
+
+    wait_postgres_container_ready "$target_cid" "$bootstrap_pw_file" true ||
+        fail "Target PostgreSQL $target_major container failed initialization."
+
+    if [[ ${OSCAR_TEST_FAIL_PG_UPGRADE_AFTER_INIT:-0} == 1 ]]; then
+        fail 'Simulated PostgreSQL major-upgrade failure (OSCAR_TEST_FAIL_PG_UPGRADE_AFTER_INIT=1) to prove automatic zero-copy rollback.'
+    fi
+
+    docker run --rm --network "container:$target_cid" --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --tmpfs /tmp:rw,noexec,nosuid,nodev --user 999:999 \
+        --entrypoint /usr/local/bin/oscar-upgrade-pg-cluster \
+        --volume "$stage_vol:/stage" \
+        --volume "$bootstrap_pw_file:/run/secrets/postgres_bootstrap_password:ro" \
+        --volume "$app_pw_file:/run/secrets/oscar_db_password:ro" \
+        "$pg_image" restore /stage
+
+    docker stop --timeout 60 "$target_cid" >/dev/null
+    docker rm -f "$target_cid" >/dev/null 2>&1 || true
+    pg_upgrade_active_target_cid=''
+
+    docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --user 999:999 --entrypoint sh --volume "$data_vol:/var/lib/postgresql:ro" "$pg_image" -eu -c \
+        '[ -f "/var/lib/postgresql/$1/docker/PG_VERSION" ] && [ "$(tr -d "[:space:]" <"/var/lib/postgresql/$1/docker/PG_VERSION")" = "$1" ]' \
+        verify-target "$target_major" || fail "Post-migration PG_VERSION verification failed."
+
+    # Keep /var/lib/postgresql/<cluster_major> untouched until compose up --wait verifies all services healthy!
+    pg_upgrade_active_rollback_armed=false
+    trap - EXIT HUP INT TERM
+    pg_upgrade_stage_volume=$stage_vol
+    pg_upgrade_source_major=$cluster_major
+    pg_upgrade_target_major=$target_major
+}
+
 upgrade_persistent_state() {
     # Keep the deployment-scoped storage-administration lock for the complete
-    # offline transition. A backup/restore therefore cannot enter after OSCAR
-    # stops but before the lifecycle index is durable and the application has
-    # restarted on the new image.
+    # offline transition so backups/restores cannot interleave during upgrade.
     heading 'Preparing persistent OSCAR state for this release'
     compose stop gateway
     compose stop oscar
 
-    # Releases before 3.11.0 over-mounted /var/lib/oscar/backups. Remove only an
-    # empty legacy mountpoint; nonempty content always requires an explicit
-    # operator decision and is never silently discarded.
-    docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-        --user 10001:10001 --entrypoint sh --volume oscar_oscar_state:/state "$(oscar_image)" -eu -c '
-        umask 077
-        if [ -e /state/backups ] || [ -L /state/backups ]; then
-            [ -d /state/backups ] && [ ! -L /state/backups ] || {
-                echo "Legacy embedded backup path is not a regular directory." >&2; exit 1;
-            }
-            rmdir -- /state/backups || {
-                echo "Legacy embedded /var/lib/oscar/backups is nonempty. Preserve or export its contents, explicitly empty that non-authoritative volume path, then retry upgrade." >&2
-                exit 1
-            }
-        fi
-    '
+    upgrade_postgres_major_if_needed
 
-    heading 'Migrating daily-file lifecycle index'
-    compose run --rm --no-deps --user 10001:10001 --entrypoint sh oscar -eu -c '
-        umask 077
-        exec java -cp '\''/opt/oscar/lib/*'\'' \
-            com.botts.impl.service.dailyfile.DailyFileJournalIndexMigration \
-            --config /var/lib/oscar/config.json
-    '
+    cleanup_pg_post_upgrade_on_exit() {
+        local status=$?
+        if ((status != 0)) && [[ -n $pg_upgrade_source_major && -n $pg_upgrade_target_major ]]; then
+            printf 'ERROR: Release startup failed after PostgreSQL %s -> %s upgrade; performing instant zero-copy rollback.\n' \
+                "$pg_upgrade_source_major" "$pg_upgrade_target_major" >&2
+            stop_deployment_ordered >/dev/null 2>&1 || true
+            rollback_side_by_side_postgres_upgrade \
+                "$pg_upgrade_target_major" "$pg_upgrade_source_major" "$(postgres_image)" oscar_postgres_data || true
+            [[ -z $pg_upgrade_stage_volume ]] || docker volume rm -f "$pg_upgrade_stage_volume" >/dev/null 2>&1 || true
+        fi
+        return "$status"
+    }
+    if [[ -n $pg_upgrade_source_major && -n $pg_upgrade_target_major ]]; then
+        trap cleanup_pg_post_upgrade_on_exit EXIT HUP INT TERM
+    fi
 
     compose config --quiet
     # All release-local bind sources change when an upgrade is extracted into
     # a clean directory. Recreate every service without renewing named volumes
     # so mounts and Compose provenance point at this exact release.
     compose up --detach --force-recreate --no-build --pull never --wait --wait-timeout 240
+
+    if [[ -n $pg_upgrade_source_major && -n $pg_upgrade_target_major ]]; then
+        trap - EXIT HUP INT TERM
+        remove_superseded_postgres_major_dir \
+            "$pg_upgrade_source_major" "$pg_upgrade_target_major" "$(postgres_image)" oscar_postgres_data
+        [[ -z $pg_upgrade_stage_volume ]] || docker volume rm -f "$pg_upgrade_stage_volume" >/dev/null 2>&1 || true
+        printf 'PostgreSQL major-version upgrade %s -> %s verified and active across all services (superseded PG %s directory removed).\n' \
+            "$pg_upgrade_source_major" "$pg_upgrade_target_major" "$pg_upgrade_source_major"
+        printf 'Note: physical pg_basebackup snapshots from PostgreSQL %s are tied to that major version; take a fresh backup after upgrade if backups are enabled.\n' \
+            "$pg_upgrade_source_major"
+    fi
 }
 
 confirm_daily_journal_backup() (
@@ -1805,7 +2221,7 @@ create_backup() (
         .dockerignore .env.example DEPLOYMENT.md QUICKSTART.md compose.yaml
         docker/gateway/default.conf docker/oscar/archive-object-helper.sh docker/oscar/atomic-publish.c docker/oscar/Dockerfile docker/oscar/entrypoint.sh
         oscar-setup.ps1 oscar-setup.sh oscar-storage.ps1 oscar-storage.sh oscar.bat oscar.sh
-        postgis/Dockerfile postgis/archive-wal.sh postgis/merge-wal-restore.sh postgis/prepare-restore.sh postgis/init-app-role.sh postgis/init-extensions.sql validate-storage-archive.sh
+        postgis/Dockerfile postgis/archive-wal.sh postgis/merge-wal-restore.sh postgis/prepare-restore.sh postgis/upgrade-pg-cluster.sh postgis/init-app-role.sh postgis/init-extensions.sql validate-storage-archive.sh
     )
     tar -C "$script_dir" -czf "$work/release-config.tar.gz" "${release_config_files[@]}"
 
@@ -2186,14 +2602,19 @@ clear_restore_recovery_settings() {
 }
 
 assert_restore_settings_removed_from_data_volume() {
+    local pg_image target_major
+    pg_image=$(postgres_image)
+    target_major=$(postgres_image_major_version "$pg_image") ||
+        fail "Could not determine PG_MAJOR from release PostGIS image: $pg_image"
     docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-        --user 999:999 --entrypoint sh --volume oscar_postgres_data:/data:ro \
-        "$(postgres_image)" -eu -c '
-            test ! -e /data/recovery.signal
-            test ! -e /data/standby.signal
-            test ! -e /data/postgresql.auto.conf ||
-                ! grep -Eq "^[[:space:]]*(restore_command|recovery_target|recovery_target_timeline|recovery_target_action)[[:space:]]*=" /data/postgresql.auto.conf
-        '
+        --user 999:999 --entrypoint sh --volume oscar_postgres_data:/var/lib/postgresql:ro \
+        "$pg_image" -eu -c '
+            pgdata="/var/lib/postgresql/$1/docker"
+            test ! -e "$pgdata/recovery.signal"
+            test ! -e "$pgdata/standby.signal"
+            test ! -e "$pgdata/postgresql.auto.conf" ||
+                ! grep -Eq "^[[:space:]]*(restore_command|recovery_target|recovery_target_timeline|recovery_target_action)[[:space:]]*=" "$pgdata/postgresql.auto.conf"
+        ' check-restore-settings "$target_major"
 }
 
 confirm_clean_restored_postgres_runtime() {
@@ -2321,10 +2742,25 @@ restore_backup() (
     cp -a "$script_dir/.env" "$script_dir/secrets" "$script_dir/tls" "$safety/"
     assert_deployment_volume_ownership
     stop_deployment_ordered
+    local pg_image target_major
+    pg_image=$(postgres_image)
+    target_major=$(postgres_image_major_version "$pg_image") ||
+        fail "Could not determine PG_MAJOR from release PostGIS image: $pg_image"
     source_timeline=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-        --user 999:999 --entrypoint sh --volume oscar_postgres_data:/data \
-        --volume "$restore_stage/postgres:/restore-source:ro" "$(postgres_image)" -eu -c \
-        'find /data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; cp -a /restore-source/. /data/; exec /usr/local/bin/oscar-prepare-restore /data')
+        --user 999:999 --entrypoint sh --volume oscar_postgres_data:/var/lib/postgresql \
+        --volume "$restore_stage/postgres:/restore-source:ro" "$pg_image" -eu -c '
+            target_major=$1
+            [ -f /restore-source/PG_VERSION ] || { echo "Restored PostgreSQL backup is missing PG_VERSION." >&2; exit 1; }
+            backup_major=$(tr -d "[:space:]" </restore-source/PG_VERSION)
+            [ "$backup_major" = "$target_major" ] || {
+                printf "Backup PostgreSQL major (%s) does not match release PostgreSQL major (%s).\n" "$backup_major" "$target_major" >&2
+                exit 1
+            }
+            find /var/lib/postgresql -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+            install -d -m 0700 "/var/lib/postgresql/$target_major" "/var/lib/postgresql/$target_major/docker"
+            cp -a /restore-source/. "/var/lib/postgresql/$target_major/docker/"
+            exec /usr/local/bin/oscar-prepare-restore "/var/lib/postgresql/$target_major/docker"
+        ' restore-pg "$target_major")
     [[ $source_timeline =~ ^[1-9][0-9]{0,9}$ ]] || fail 'PostgreSQL restore preparation did not emit the authenticated source timeline.'
     docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
         --user 10001:10001 --entrypoint sh --volume oscar_oscar_state:/state \
@@ -3017,7 +3453,7 @@ EOF
 
 case $storage_command in
     help|-h|--help) ;;
-    backup|backup-verify|backup-prune|restore)
+    backup|backup-verify|restore)
         require_supported_storage_host
         require_admin
         require_configured
@@ -3050,7 +3486,6 @@ esac
 case $storage_command in
     backup) create_backup ;;
     backup-verify) verify_backup "${1:-}" ;;
-    backup-prune) fail 'backup-prune is retired in single-backup mode; each successful backup atomically replaces CURRENT and then retires the previous snapshot.' ;;
     restore) restore_backup "$@" ;;
     prepare-directories) prepare_storage_directories "$@" ;;
     upgrade-state) upgrade_persistent_state ;;

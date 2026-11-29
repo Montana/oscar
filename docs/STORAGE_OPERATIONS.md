@@ -1,14 +1,14 @@
-# OSCAR 3.12.2 storage operations
+# OSCAR 4.0.0 storage operations
 
 This is the administrator runbook for OSCAR's PostgreSQL hot store, primary Parquet cold tier,
-direct daily journal, retained media, and optional single coordinated snapshot. Commands assume the extracted 3.12.0
+direct daily journal, retained media, and optional single coordinated snapshot. Commands assume the extracted 4.0.0
 release directory is the current directory.
 
 For design rationale see [Storage architecture](STORAGE_ARCHITECTURE.md). For exact state
 transitions see [Data lifecycle](DATA_LIFECYCLE.md). For recovery see
 [Backup and restore](BACKUP_RESTORE.md).
 
-Run these procedures only on the supported Ubuntu Server 24.04 x86-64 or Windows 11 x86-64 Docker
+Run these procedures only on the supported Ubuntu Server 24.04 or 26.04 LTS x86-64 or Windows 11 x86-64 Docker
 Desktop/WSL 2 hosts. macOS deployment and storage commands fail closed and are not an operational
 fallback.
 
@@ -34,7 +34,7 @@ fallback.
    `%ProgramData%\OSCAR\StorageLocks` (Windows), so a
    clean-release upgrade cannot evade an older process's lock.
 
-## Standard 3.12.0 configuration
+## Standard 4.0.0 configuration
 
 New installations receive these defaults from `dist/config/standard/config.json`:
 
@@ -44,25 +44,25 @@ New installations receive these defaults from `dist/config/standard/config.json`
 | Journal force limits | 1 s / 128 records / 1 MiB | Maximum time/count/bytes before a segment force |
 | Journal segment limits | 64 MiB / 15 min | Bounds recovery scan and segment size |
 | Journal `zoneId` | `UTC` | Defines immutable daily windows and local timestamp field |
-| Journal observation mode | `LATEST` | Keeps the live `dailyFile` events required for lane occupancy processing; only completed manifest-validated local days are removed, so the current unsealed day remains queryable |
-| Daily-file cleanup work limit | 50 lane/day attempts per invocation | Bounds both the midnight attempt and each hourly manifest-gated retry while an outage backlog converges oldest-first |
+| `archive.liveOnlyOutputNames` & journal slice API | `["dailyFile"]` (`dailyFileObservationMode = LATEST` on driver) | `OscarTieredObsStore.add()` short-circuits `dailyFile` in `O(1)` (`0` PostgreSQL, WAL, or Parquet rows — cutting 50-lane telemetry row volume by `~35%`), while ConSys MQTT continues live delivery and `DailyFileJournalService` serves both today's unsealed live journal (`~11 ms` latency) and historical published CSVs via `/buckets/dailyfiles/dailyfile-slice` |
+| Daily-file cleanup work limit (standalone non-tiered stores only) | 50 lane/day attempts per invocation | Bounds manifest-gated cleanup when running a standalone non-tiered PostGIS store |
 | Sealed journal retention / backup gate | 30 days / `false` | Deletes private sealed source only after the later of day close or publication plus immutable-publication validation and exact frozen replay; sites may opt into an additional verified-backup requirement |
 | Sealed journal lifecycle queue | bounded durable batches | Avoids startup and periodic all-history directory scans while recovery and deletion backlogs converge |
-| Database `idProviderType` | `SEQUENTIAL` | Required for exact, race-free archive ownership |
-| Database batch | 10,000 rows / 1 s | Bounded insert transaction and commit period |
-| Primary stage window / delay / future skew | 30 min / 5 min / 5 min | The 26 allowlisted operational and evidentiary outputs (`gammaCounts`, `gammaThreshold`, `neutronCounts`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`, `status`, `emlContextual`, `emlScanContextual`, `emlAnalysis`, `dailyFile`, `connectionStatus`, `occupancyStatus`, `tamper`, `occupancy`, `adjudication`, `report`, `siteStatistics`, `nationalSummary`, `vehicleOcr`, `location`, `alarm`, `KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport`) commit to UTC-aligned LOGGED PostgreSQL children first; a closed child becomes Parquet-eligible after the delay, and farther-future detector clocks are rejected |
-| Hourly mutable health & command cleanup | 1 h (`connectionStatus`, routine `Clear` `occupancyStatus` when `PARQUET_PRIMARY` is disabled) / 24 h (transient `cmd_commands`) | In `PARQUET_PRIMARY`, operational streams retire by dropping verified 30-minute `osg_*` partitions (`DatabasePurger` skips row-wise observation deletes so zero tombstones are created), while `PostgisCommandStoreImpl` prunes completed transient non-`adjudicationControl` commands > 24 h old |
+| Database `idProviderType` & pgJDBC cache | `SEQUENTIAL` + `prepareThreshold=3`, `preparedStatementCacheQueries=256`, `preparedStatementCacheSizeMiB=5` | Required for exact, race-free archive ownership and HikariCP server-prepared statement caching |
+| Database batch | 10,000 rows / 1 s | Direct child multi-row batched inserts (`~1.49 ms` / 64-row batch) into cached `osg_*` partitions with `55 s` Java throttling on `obs_datastreams` range updates |
+| Primary stage window / delay / future skew | 30 min / 5 min / 5 min | The **25** persisted operational and evidentiary outputs (`gammaCounts`, `gammaThreshold`, `neutronCounts`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`, `status`, `emlContextual`, `emlScanContextual`, `emlAnalysis`, `connectionStatus`, `occupancyStatus`, `tamper`, `occupancy`, `adjudication`, `report`, `siteStatistics`, `nationalSummary`, `vehicleOcr`, `location`, `alarm`, `KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport`) commit to UTC-aligned LOGGED PostgreSQL children first; a closed child becomes Parquet-eligible after the delay, and farther-future detector clocks are rejected |
+| Hourly mutable health & command cleanup | `DatabasePurger` short-circuit in `PARQUET_PRIMARY` / 24 h (transient `cmd_commands`) | In `PARQUET_PRIMARY`, operational streams retire by dropping verified 30-minute `osg_*` partitions (`DatabasePurger` short-circuits row-wise observation deletes so zero tombstones are created), while `PostgisCommandStoreImpl` prunes completed transient non-`adjudicationControl` commands > 24 h old |
 | Parquet-primary worker interval | 1 min | Background export, parity, and retirement cadence; the at-most-one-hour normal staging budget is an SLO, not a hard deadline during failure or backlog |
 | Archive work bounds | 2 generations / 2 verifications / 8 partition retirements / 15 min | Independently bounds each lifecycle phase and stops starting new generations at the duration bound; in-progress publication completes safely |
-| Maximum generation | 2,000,000 rows / lower of 2 GiB operator cap or 1/2 DuckDB memory for `RAW_TELEMETRY` (`128 MiB` standard) and 1/8 DuckDB memory for `RAW_EVENTS` (`32 MiB` standard) | Closed 30-minute windows split directly at export into write-once `RAW_TELEMETRY` (17 high-rate streams, 11 columns, `1.0x` write amplification) and Bloom-indexed `RAW_EVENTS` (9 searchable event/summary streams, 20 columns) via file-backed DuckDB + native `DuckDBAppender`; deterministic `(phenomenontime,id)` prefixes become same-window revisions, and a single oversized row fails closed in the LOGGED child |
-| DuckDB memory / threads | 256 MiB / 2 per connection | Bounds native memory and CPU for every export, verification, parity, delete, cold query, metadata scan, and count |
-| DuckDB session admission | 2 process-wide / 30 s wait (`1` interactive permit reserved during export) | Fairly bounds the aggregate native-memory/CPU/spill multiplier and prevents background archive exports from starving interactive Viewer queries |
-| DuckDB spill | 4 GiB per operation in `/var/lib/oscar/duckdb-tmp` | Each connection gets a mode-0700 private child that is removed on close; scratch must be disjoint from the immutable archive and is excluded from backup |
-| PostgreSQL shared memory & `VACUUM` | `shm_size: 256m` + `VACUUM (ANALYZE, PARALLEL 0)` | Prevents PostgreSQL 16 parallel maintenance from exhausting Docker's default `64 MiB` `/dev/shm`, paired with tightened catalog/overlay autovacuum and bloat-gated online `oscar_obs_overlay` maintenance |
-| JVM G1GC idle-heap uncommit | `-XX:G1PeriodicGCInterval=300000 -XX:+G1PeriodicGCInvokesConcurrent -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=35` | Periodically returns unused heap pages to the host OS during quiet periods without stop-the-world pauses |
+| Maximum generation | 2,000,000 rows / lower of 2 GiB operator cap or 1/2 DuckDB memory for `RAW_TELEMETRY` (`128 MiB` standard) and 1/8 DuckDB memory for `RAW_EVENTS` (`32 MiB` standard) | Closed 30-minute windows stream zero-spill off `osg_*_time_id_asc_idx` (`0.00 MiB` temp spill) into write-once `RAW_TELEMETRY` (16 high-rate persisted streams, 11 columns, `1.0x` write amplification) and Bloom-indexed `RAW_EVENTS` (9 searchable event/summary streams, 20 columns) via file-backed DuckDB `1.5.6.0` + native `DuckDBAppender`; deterministic `(phenomenontime,id)` prefixes become same-window revisions, and a single oversized row fails closed in the LOGGED child |
+| DuckDB `1.5.6.0` memory / threads | 256 MiB / 2 per connection | Bounds native memory and CPU for every export, verification, parity, delete, cold query, metadata scan, and count |
+| DuckDB session admission & read pool | 2 process-wide / 30 s wait (`1` interactive permit reserved during export; 2-slot reusable read-session pool with `90 s` idle TTL) | Fairly bounds the aggregate native-memory/CPU/spill multiplier, reuses clean read-only sessions (discarding on cancel/error/dirty state), gates local Parquet staging strictly on `isPathOn9pMount(...)` (zero Linux NVMe write amplification), and prevents background archive exports from starving interactive Viewer queries |
+| DuckDB spill | 4 GiB (`4,096 MiB`) per operation in `/var/lib/oscar/duckdb-tmp` | Each connection gets a mode-0700 private child that is removed on close; scratch must be disjoint from the immutable archive and is excluded from backup |
+| PostgreSQL 19 tuning, shared memory & `VACUUM` | `shm_size: 256m`, `shared_buffers=512MB`, `work_mem=32MB`, `random_page_cost=1.1`, `effective_io_concurrency=64`, `io_method=worker`, `io_max_workers=6`, `io_combine_limit=256kB`, `wal_compression=lz4` + `VACUUM (ANALYZE, PARALLEL 0)` | SSD/NVMe async worker I/O and LZ4 WAL compression while preventing PostgreSQL 19 parallel maintenance from exhausting `/dev/shm`, paired with tightened catalog/overlay autovacuum and bloat-gated online `oscar_obs_overlay` maintenance |
+| JVM G1GC idle-heap uncommit | `-XX:+UseCompactObjectHeaders -XX:G1PeriodicGCInterval=300000 -XX:+G1PeriodicGCInvokesConcurrent -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=35` | Compact object headers plus concurrent periodic return of unused heap pages to the host OS (`2.36 GiB` steady RAM vs. `6.54 GiB` under Generational ZGC on 50 lanes) |
 | Config backup rotation | `25` timestamped `config.json.bak.<yyyyMMddHHmmss>` files (`-Dosh.config.maxBackups`) | Bounds automatic backup accumulation in `/var/lib/oscar` on every `config.json` commit while preserving manually named backup files |
 | Parquet compression | ZSTD level 6 | Cold-storage size/CPU tradeoff |
-| Inactive `HOT_RETENTION` compatibility | 2 retention days / 60 min interval / 3 rollback days | Retained for configuration compatibility; these values do not impose a 72-hour raw PostgreSQL overlap in `PARQUET_PRIMARY` |
+| Retired `HOT_RETENTION` deserialization fields | 2 retention days / 60 min interval / 3 rollback days | Inert JSON config-deserialization fields only (`StorageMode.HOT_RETENTION` is `@Deprecated` and fails closed at startup in `TieredArchiveConfig.validate()` / `archiveCutoff()`) |
 | `deleteHotAfterArchive` | `true` | After object re-hash and exact parity, transactionally detaches and drops a complete primary-stage child; it does not delete mutable event/workflow rows |
 | Video retention age | 0 days | Makes a completed source video immediately eligible for asynchronous five-JPEG conversion on a retention scan |
 | Retention scan / catch-up | 5 min / 6 h forward | Bounds normal discovery and catch-up work after downtime |
@@ -92,31 +92,31 @@ candidate mutation.
 the tiered database owns gamma/neutron lifecycle. It does not disable connection-status maintenance
 or manifest-gated daily-file compatibility cleanup.
 
-The `PARQUET_PRIMARY` setting applies only to fresh databases initialized from this standard
-profile. PostgreSQL is still the short-lived commit-durable staging layer for the allowlisted immutable outputs,
-and remains the system of record for mutable occupancy/alarm events, adjudications, reports,
-metadata, overlays, tombstones, and non-allowlisted streams. Fresh primary staging children omit the
-generic observation-payload GIN and mutable-event indexes; purpose-built event indexes remain on
-the parent. Upgrade preserves an
-existing schema and configuration rather than dropping that index or silently changing its mode.
+`PARQUET_PRIMARY` is the sole supported tiered storage mode in OSCAR 4.0.0 (`StorageMode.HOT_RETENTION`
+is `@Deprecated` and fails closed at startup; `:8444` `oscar-sandbox` runs `PARQUET_PRIMARY` with
+`enabled=false`). PostgreSQL is still the short-lived commit-durable staging layer for the 25
+persisted outputs, and remains the system of record for mutable occupancy/alarm overlays,
+adjudications, reports, metadata, tombstones, and singleton configuration streams. Primary staging
+children omit generic observation-payload GIN and mutable-event indexes (`osg_*_time_id_asc_idx`
+serves zero-spill exports directly); purpose-built event indexes remain on the parent.
 
-Variable PostgreSQL keyset observation pages are deliberately kept unnamed at statement scope
-(`prepareThreshold=0`). The same query shape is reused for different stream-ID sets and time
-windows; allowing PostgreSQL to promote it to a generic server plan can make a 100-stream
-connection-status cleanup scan the global observation-time index instead of the selective
-stream/time indexes. Per-page planning has a small bounded cost and prevents that sustained CPU/I/O
-regression, while ordinary ingest and stable queries retain server preparation and binary transfer.
-Retention filters use native closed-open temporal ranges without a Java value predicate, so the
+Connection-pool defaults enable pgJDBC server-prepared statement caching (`prepareThreshold=3`,
+`preparedStatementCacheQueries=256`, `preparedStatementCacheSizeMiB=5`) for hot ingestion and stable
+catalog lookups, while variable PostgreSQL keyset observation pages deliberately override
+`prepareThreshold=0` at statement scope so variable stream-ID sets and time windows never get
+promoted to a generic full-index plan. Retention filters use native closed-open temporal ranges without a Java value predicate, so the
 database can apply the requested batch limit; the H2 implementation independently preserves the
 same open/closed endpoint semantics at its inclusive physical cursor.
 
-An upgraded deployment keeps its persisted `/var/lib/oscar/config.json`; the release does not
-silently replace site configuration. Always inspect the running module settings rather than assume
-the file shipped in the ZIP became active.
+An upgraded deployment keeps its persisted `/var/lib/oscar/config.json` (`TieredArchiveConfig.validate()`
+automatically upgrades unmodified pre-`4.0` 26-output lists in memory at startup to the 25 persisted
+outputs + `liveOnlyOutputNames: ["dailyFile"]`); the release does not silently replace site
+configuration. Always inspect the running module settings rather than assume the file shipped in the
+ZIP became active.
 
 ## New installation and storage paths
 
-For a new 3.12.0 production system, keep the live archive on durable monitored storage. Backup mode
+For a new 4.0.0 production system, keep the live archive on durable monitored storage. Backup mode
 is disabled until an administrator deliberately selects a safe absolute backup path that does not
 overlap the release or archive roots. A separate physical drive is recommended for failure
 isolation, but it is not required:
@@ -181,7 +181,7 @@ located inside one of those roots).
 
 Each active root also has an administrator-owned `.oscar-storage-root` identity with format
 `oscar-storage-root-identity`, version `1`, the deployment UUID, root kind (`archive` or `backup`),
-claim time, and explicit-adoption audit fields. A missing marker on a nonempty active root,
+and claim time. A missing marker on a nonempty active root,
 a foreign deployment UUID, a swapped root kind, unsafe ownership/ACL, or a symlink/reparse-point
 marker is a hard failure. The Ubuntu archive root is a root-owned service-group directory mode
 `1770`; the sticky bit protects the root-owned marker. The
@@ -191,11 +191,8 @@ Docker-engine-equivalent privileged group. Backup commands require `OSCAR_BACKUP
 validate the applicable roots and Docker-volume identities. `backup-verify` may run with services
 offline, but not while the deployment policy is disabled. It publishes/replaces `VERIFIED` and
 normalizes permissions; any optional live-catalog write is separately volume-ownership-gated.
-
-An upgrade may adopt a verified, nonempty legacy root exactly once with
-`--adopt-legacy-storage-roots` on Ubuntu or `-AdoptLegacyStorageRoots` on Windows. Setup records
-`adoption=explicit-existing`, UTC time, and actor in each marker. Do not use adoption for an empty
-replacement path or a root from another deployment. Empty new roots are claimed automatically.
+Empty new roots are claimed automatically during `oscar init` or `oscar upgrade` when enabling
+`single` backup mode.
 
 Ubuntu:
 
@@ -213,59 +210,45 @@ Use local NTFS for a Windows release directory; do not put live database or jour
 cloud-synchronization folder. On Ubuntu, avoid network filesystems that cannot provide the required
 rename, force, ownership, and PostgreSQL semantics.
 
-### Existing pre-3.11.0 deployments
+### Clean-start `4.0.0` baseline & continual `4.0.0+` upgrades
 
-The complete 3.12.0 storage profile is not an automatic in-place conversion. `oscar upgrade` preserves
-the existing application configuration and database volume, and PostgreSQL data checksums are an
-initial-cluster property.
+OSCAR 4.0.0 establishes the clean-start global foundation: native versioned PostgreSQL 19.0 +
+PostGIS 3.7.0 (`PGDATA=/var/lib/postgresql/19/docker`, `--data-checksums`, zero anonymous volumes),
+single-pass streaming `PARQUET_PRIMARY` with WGS-84 spatial catalog envelopes, JDK 25 LTS, and
+Dual-LTS Ubuntu 24.04 / 26.04 + Windows 11 support. In-place `oscar upgrade` enforces a fail-closed
+`>= 4.0.0` floor so pre-4.0 pilot deployments (`3.5`–`3.12`) are replaced cleanly via `oscar init`
+while all future `4.0.0 -> 4.x -> 5.x` releases upgrade seamlessly in place — including automatic
+side-by-side PostgreSQL major-version upgrades inside `oscar_postgres_data` with exact per-table
+row-count parity checks and instant zero-copy rollback on failure.
 
-One narrow compatibility migration is automatic: supported `oscar upgrade` stops the application
-tier and runs the restartable daily-file lifecycle-index migration before startup. The tool reads
-the retained `/var/lib/oscar/config.json`, uses the configured Daily File Journal root/directory/zone,
-and skips safely when that module is absent. It upgrades an earlier 3.12.0 preview journal without
-scanning its historical tree on a live module thread. It does not convert a pre-3.11.0 database or
-configuration into the complete tiered-storage profile. The same deployment-scoped lock excludes
-backup, restore, and archive administration until the new services pass health checks. On failure,
-final metadata stays uncommitted while restart-safe work markers may remain; the application stays
-stopped, so fix the reported condition and rerun `upgrade`.
-
-The 3.12.0 observation schema also installs a corrected natural-key unique index that treats null
-feature, phenomenon-time, and result-time fields as equal. This is important because a null result
-time is normal for OSCAR observations. If an older database already contains duplicates under that
-corrected key, PostgreSQL deliberately refuses to create the index instead of choosing a row or
-silently retaining ambiguity. Audit and resolve those duplicates under an approved migration before
-attempting an in-place database upgrade. A fresh 3.12.0 database has no such cleanup requirement.
-
-For the disposable test systems, initialize a clean 3.12.0 deployment and new database. For a
-production pre-3.11.0 system whose history must remain available:
+If an early pre-4.0 pilot site has history that local policy requires preserving:
 
 1. freeze retention/deletion changes;
-2. take and verify the existing system's supported backup/export;
-3. retain the old deployment read-only for policy lookup;
-4. initialize 3.12.0 on clean state;
-5. validate lane configuration and workflows;
-6. migrate only records required by an approved, tested migration procedure; and
-7. preserve the pre-3.11.0 system until retention and audit owners accept the transition.
+2. take and verify the existing pilot system's supported export/backup;
+3. retain the old pilot deployment read-only for policy lookup;
+4. initialize OSCAR 4.0.0 on clean state (`oscar init`);
+5. validate lane configuration, storage workflows, and backups; and
+6. preserve the old pilot system until retention and audit owners accept the cutover.
 
-Do not erase an old production volume simply to make the 3.12.0 module start.
+Do not erase a needed pilot volume before its independent export is verified.
 
 ## Production rollout
 
 ### Phase 1: validate the primary cold tier
 
-The shipping profile commits all 26 allowlisted operational and evidentiary outputs
+The shipping profile commits all **25** persisted operational and evidentiary outputs
 (`gammaCounts`, `gammaThreshold`, `neutronCounts`, `setupGamma`, `setupNeutron`, `speed`,
 `backgroundReport`, `foregroundReport`, `status`, `emlContextual`, `emlScanContextual`,
-`emlAnalysis`, `dailyFile`, `connectionStatus`, `occupancyStatus`, `tamper`, `occupancy`,
-`adjudication`, `report`, `siteStatistics`, `nationalSummary`, `vehicleOcr`, `location`, `alarm`,
-`KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport`) to LOGGED,
-UTC-aligned 30-minute PostgreSQL staging children, then makes each closed child Parquet-eligible
-after five minutes and runs the worker every minute (while reconciling existing route entries and
-retroactively migrating any legacy unarchived parent-table rows for those 26 outputs to Parquet on
-startup and compacting `ONLY oscar.obs`). After manifest-last activation, object re-hash,
-and exact row/UUID parity, it populates `oscar_obs_latest`, 22 per-generation summary counters on
-`oscar_archive_schema`, and `oscar_event_locator`, then transactionally detaches and drops the
-complete child. There is no three-day duplicate-raw overlap in `PARQUET_PRIMARY`. The normal stage
+`emlAnalysis`, `connectionStatus`, `occupancyStatus`, `tamper`, `occupancy`, `adjudication`,
+`report`, `siteStatistics`, `nationalSummary`, `vehicleOcr`, `location`, `alarm`,
+`KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport` — while `"dailyFile"`
+is short-circuited in `archive.liveOnlyOutputNames` and served via ConSys MQTT +
+`DailyFileJournalService`) to LOGGED, UTC-aligned 30-minute PostgreSQL staging children, then makes
+each closed child Parquet-eligible after five minutes and runs the zero-spill export worker every
+minute. After manifest-last `UNNEST + sha256` activation, object re-hash, and single-connection
+`verifyHotColdParity()` row/UUID parity, it populates `oscar_obs_latest`, **26** per-generation
+summary counters on `oscar_archive_schema`, and `oscar_event_locator`, then transactionally detaches
+and drops the complete child. There is no three-day duplicate-raw overlap in `PARQUET_PRIMARY`. The normal stage
 budget is at most one hour, but failure, backlog, lock contention, or downtime can extend it. Only
 static singleton configuration streams (`sensorLocation`, `adjudicationCodes`, `siteInfo`, ~52 rows
 total across 50 lanes) remain in `ONLY oscar.obs`, while adjudications of archived `occupancy` rows
@@ -337,9 +320,9 @@ off-site recovery point and apply the same policy to portable copies.
 
 The archive commands require a configured deployment. Backup, verification, and restore additionally
 require `OSCAR_BACKUP_MODE=single`; disabled mode returns opt-in guidance before any mutation.
-Mutating commands also require root/Administrator privileges. `backup-prune` is retired, hidden from
-launcher menus, and retained only as a no-op compatibility command that explains the one-snapshot
-`CURRENT` model.
+Mutating commands also require root/Administrator privileges. Single-snapshot atomic `CURRENT`
+rotation automatically replaces the previous verified snapshot after the new snapshot passes full
+acceptance, so manual snapshot pruning is unnecessary.
 
 The coordinated backup excludes the reserved `/var/lib/oscar/duckdb-tmp` path exactly. Keep that
 default for scratch stored in OSCAR's persistent state. A custom DuckDB temporary parent is valid
@@ -785,7 +768,7 @@ docker compose exec -T oscar sh -c \
    printf "cold_archive_files="; find /var/lib/oscar/archive -xdev -type f | wc -l; \
    df -h /var/lib/oscar/archive /var/lib/oscar'
 docker compose exec -T postgres sh -c \
-  'du -sh /var/lib/postgresql/data; df -h /var/lib/postgresql/data'
+  'du -sh /var/lib/postgresql/19/docker; df -h /var/lib/postgresql'
 sudo du -sh -- \
   "$(awk -F= '$1=="OSCAR_ARCHIVE_DIR" {print substr($0,index($0,"=")+1)}' .env)"
 ```
@@ -825,7 +808,7 @@ docker compose exec -T postgres sh -eu -c '
 ```
 
 WAL, checkpoints, temporary I/O, and query work should be trended rather than judged from one
-sample. PostgreSQL 16 exposes useful fields in `pg_stat_wal`, `pg_stat_bgwriter`, and
+sample. PostgreSQL 19 exposes useful fields in `pg_stat_wal`, `pg_stat_checkpointer`, `pg_stat_io`, and
 `pg_stat_database`; `pg_stat_statements` is preloaded and created for new deployments.
 
 ```sh
@@ -888,7 +871,7 @@ Track at least:
 | Retained-media lane parent cannot be resolved | No new manifest; source and retry state remain | Verify the RPM/camera systems are members of the intended OSH lane and that the deployed PostgreSQL datastore supports `getParent`; do not relabel an existing manifest by hand |
 | Media publication fails | Partial set stays invisible; source preserved; retry ledger records failure | Check FFmpeg, source integrity, filesystem/rename/space; allow idempotent retry |
 | Pressure cleanup cannot reach target | Protected data stays; error is logged | Add capacity or perform approved cold/media retention; never remove journal/adjudication files ad hoc |
-| PostgreSQL reports archiver activity or an external WAL mount | Deployment drifted from the 3.12.2 profile | Stop rollout, preserve legacy data, restore `archive_mode=off`/no-WAL-bind configuration through the supported release, and requalify backup/restore |
+| PostgreSQL reports archiver activity or an external WAL mount | Deployment drifted from the 4.0.0 profile | Stop rollout, preserve legacy data, restore `archive_mode=off`/no-WAL-bind configuration through the supported release, and requalify backup/restore |
 | Backup fails | `.partial` or finalized-but-unverified directory remains; services are resumed where possible | Check `status`, preserve diagnostics, correct the cause, then re-verify or run a new backup |
 | Restore fails | Deployment may remain stopped/partial | Keep producers disconnected; preserve `pre-restore-*`; repair cause and repeat from the same verified backup or escalate |
 | PostgreSQL shutdown errors appear during OSCAR stop/restart | Qualification fails; OSCAR may not complete its database-backed module drain | Use the release `oscar` launcher, which stops gateway, OSCAR, and PostgreSQL sequentially; confirm the media-retention cancellation log completes, preserve logs, and do not substitute an unscoped multi-service Compose stop/restart |

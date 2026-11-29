@@ -207,11 +207,12 @@ try {
     Assert-True ($oscarService.Contains('test -f /tmp/oscar-ready && curl --silent --show-error')) `
         'Compose health does not require application readiness before HTTP availability.'
     foreach ($g1Flag in @(
+        '-XX:+UseCompactObjectHeaders',
         '-XX:G1PeriodicGCInterval=300000',
         '-XX:+G1PeriodicGCInvokesConcurrent',
         '-XX:MinHeapFreeRatio=15',
         '-XX:MaxHeapFreeRatio=35')) {
-        Assert-True ($oscarService.Contains($g1Flag)) "Compose oscar service is missing G1GC idle-heap uncommit flag: $g1Flag"
+        Assert-True ($oscarService.Contains($g1Flag)) "Compose oscar service is missing G1GC/JDK25 flag: $g1Flag"
     }
     $postgresService = [Text.RegularExpressions.Regex]::Match(
         $compose, '^  postgres:\r?\n.*?(?=^volumes:)',
@@ -252,7 +253,6 @@ try {
     foreach ($runtimeFile in @(
         '.env',
         '.oscar-init-state',
-        '.oscar-volume-adoption',
         'secrets\oscar-admin-password.txt',
         'secrets\oscar-db-password.txt',
         'secrets\postgres-bootstrap-password.txt',
@@ -377,7 +377,7 @@ try {
     foreach ($astFixture in @(
         @{ Path = $setupScript; ExpectedShellRuns = 3 },
         @{ Path = $hostPrepScript; ExpectedShellRuns = 0 },
-        @{ Path = $storageScript; ExpectedShellRuns = 19 })) {
+        @{ Path = $storageScript; ExpectedShellRuns = 25 })) {
         $tokens = $null
         $parseErrors = $null
         $ast = [Management.Automation.Language.Parser]::ParseFile($astFixture.Path, [ref]$tokens, [ref]$parseErrors)
@@ -408,28 +408,13 @@ try {
         }
     }
 
-    # Exercise native Windows PowerShell array binding for the locked upgrade
-    # transition. The config-aware migration must precede restart, and an
-    # injected migration failure must never reach Compose up.
+    # Exercise native Windows PowerShell array binding for the OSCAR 4.0.0 locked
+    # upgrade transition: ordered stops precede the side-by-side PostgreSQL major
+    # upgrade check, config validation, and Compose up; superseded PG directories
+    # are removed ONLY after Compose up succeeds, and any startup failure after a
+    # PG major upgrade triggers instant zero-copy rollback.
     & {
         $actions = New-Object System.Collections.Generic.List[string]
-        function Get-OscarImage { return 'oscar:test' }
-        function Get-DockerShellInputOutput([string]$InputText, [string[]]$Arguments) {
-            Assert-True ($InputText.Contains('umask 077') -and
-                ([string]::Join('|', $Arguments)).Contains('--entrypoint|sh')) `
-                'Windows upgrade legacy cleanup did not use its restricted shell contract.'
-            [void]$actions.Add('legacy-cleanup')
-            return @()
-        }
-        function Get-ComposeShellInputOutput([string]$InputText, [string[]]$Arguments) {
-            $joined = [string]::Join('|', $Arguments)
-            Assert-True ($InputText.Contains('umask 077') -and
-                $InputText.Contains('--config /var/lib/oscar/config.json') -and
-                $joined.Contains('--entrypoint|sh|oscar|-seu')) `
-                'Windows upgrade migration did not preserve its config-aware restricted shell argv.'
-            [void]$actions.Add('migrate')
-            return @()
-        }
         function Invoke-Compose([string[]]$Arguments) {
             $joined = [string]::Join(' ', $Arguments)
             switch -CaseSensitive ($joined) {
@@ -442,18 +427,49 @@ try {
                 default { throw "Unexpected Windows upgrade Compose action: $joined" }
             }
         }
+        function Invoke-PostgresMajorUpgradeIfNeeded {
+            [void]$actions.Add('pg-upgrade-check')
+            return $null
+        }
         Invoke-UpgradePersistentState | Out-Null
-        Assert-True (($actions -join '|') -ceq 'stop-gateway|stop-oscar|legacy-cleanup|migrate|config|start') `
-            'Windows locked upgrade transition ordering is incorrect.'
+        Assert-True (($actions -join '|') -ceq 'stop-gateway|stop-oscar|pg-upgrade-check|config|start') `
+            "Windows locked upgrade transition ordering is incorrect: $($actions -join '|')"
     }
     & {
         $actions = New-Object System.Collections.Generic.List[string]
-        function Get-OscarImage { return 'oscar:test' }
-        function Get-DockerShellInputOutput([string]$InputText, [string[]]$Arguments) {
-            [void]$actions.Add('legacy-cleanup'); return @()
+        function Invoke-Compose([string[]]$Arguments) {
+            $joined = [string]::Join(' ', $Arguments)
+            switch -CaseSensitive ($joined) {
+                'stop gateway' { [void]$actions.Add('stop-gateway'); return }
+                'stop oscar' { [void]$actions.Add('stop-oscar'); return }
+                'config --quiet' { [void]$actions.Add('config'); return }
+                'up --detach --force-recreate --no-build --pull never --wait --wait-timeout 240' {
+                    [void]$actions.Add('start'); return
+                }
+                default { throw "Unexpected Windows major-upgrade Compose action: $joined" }
+            }
         }
-        function Get-ComposeShellInputOutput([string]$InputText, [string[]]$Arguments) {
-            [void]$actions.Add('migration-failed'); throw 'injected migration failure'
+        function Invoke-PostgresMajorUpgradeIfNeeded {
+            [void]$actions.Add('pg-upgrade-check')
+            return [pscustomobject]@{
+                SourceMajor = '16'
+                TargetMajor = '19'
+                PostgresImage = 'oscar-postgis:test'
+                StageVolume = 'oscar_pg_stage_mock'
+            }
+        }
+        function Remove-SupersededPostgresMajorDir([string]$SourceMajor, [string]$TargetMajor, [string]$PostgresImage, [string]$VolumeName) {
+            [void]$actions.Add("pg-cleanup:$SourceMajor->$TargetMajor")
+        }
+        function docker { return }
+        Invoke-UpgradePersistentState | Out-Null
+        Assert-True (($actions -join '|') -ceq 'stop-gateway|stop-oscar|pg-upgrade-check|config|start|pg-cleanup:16->19') `
+            "Windows side-by-side PG major upgrade cleanup ordering is incorrect: $($actions -join '|')"
+    }
+    & {
+        $actions = New-Object System.Collections.Generic.List[string]
+        function Invoke-PostgresMajorUpgradeIfNeeded {
+            [void]$actions.Add('pg-upgrade-failed'); throw 'injected pg major upgrade failure'
         }
         function Invoke-Compose([string[]]$Arguments) {
             $joined = [string]::Join(' ', $Arguments)
@@ -464,9 +480,44 @@ try {
         }
         $failed = $false
         try { Invoke-UpgradePersistentState | Out-Null } catch { $failed = $true }
-        Assert-True $failed 'Windows locked upgrade transition ignored migration failure.'
+        Assert-True $failed 'Windows locked upgrade transition ignored PostgreSQL major upgrade failure.'
         Assert-True (-not $actions.Contains('UNSAFE-START')) `
-            'Windows locked upgrade transition restarted after migration failure.'
+            'Windows locked upgrade transition restarted after PostgreSQL major upgrade failure.'
+    }
+    & {
+        $actions = New-Object System.Collections.Generic.List[string]
+        function Invoke-PostgresMajorUpgradeIfNeeded {
+            [void]$actions.Add('pg-upgrade-check')
+            return [pscustomobject]@{
+                SourceMajor = '16'
+                TargetMajor = '19'
+                PostgresImage = 'oscar-postgis:test'
+                StageVolume = 'oscar_pg_stage_mock'
+            }
+        }
+        function Invoke-Compose([string[]]$Arguments) {
+            $joined = [string]::Join(' ', $Arguments)
+            switch -CaseSensitive ($joined) {
+                'stop gateway' { [void]$actions.Add('stop-gateway'); return }
+                'stop oscar' { [void]$actions.Add('stop-oscar'); return }
+                'config --quiet' { [void]$actions.Add('config'); return }
+                'up --detach --force-recreate --no-build --pull never --wait --wait-timeout 240' {
+                    [void]$actions.Add('start-failed'); throw 'injected compose up failure'
+                }
+                default { throw "Unexpected Windows rollback Compose action: $joined" }
+            }
+        }
+        function Stop-DeploymentOrdered { [void]$actions.Add('rollback-stop') }
+        function Invoke-RollbackSideBySidePostgresUpgrade([string]$TargetMajor, [string]$SourceMajor, [string]$PostgresImage, [string]$VolumeName) {
+            [void]$actions.Add("pg-rollback:$TargetMajor->$SourceMajor")
+        }
+        function Remove-SupersededPostgresMajorDir { [void]$actions.Add('UNSAFE-CLEANUP') }
+        function docker { return }
+        $failed = $false
+        try { Invoke-UpgradePersistentState | Out-Null } catch { $failed = $true }
+        Assert-True $failed 'Windows upgrade swallowed compose up failure after PG major upgrade.'
+        Assert-True (($actions -join '|') -ceq 'stop-gateway|stop-oscar|pg-upgrade-check|config|start-failed|rollback-stop|pg-rollback:19->16') `
+            "Windows side-by-side PG rollback ordering is incorrect: $($actions -join '|')"
     }
     Assert-True ($storageSource.Contains('$writeThroughFlag = [uint32]2147483648')) `
         'The Windows durability barrier does not construct FILE_FLAG_WRITE_THROUGH as an unsigned value.'
@@ -655,9 +706,7 @@ param(
     [string]$Action,
     [string]$HoldAction,
     [string]$Reason,
-    [string]$Destination,
-    [int]$Keep,
-    [switch]$AdoptExistingStorageRoots
+    [string]$Destination
 )
 if ($Reason -ceq 'deliberate-child-failure') { throw 'deliberate nested storage failure' }
 $result = [ordered]@{
@@ -666,8 +715,6 @@ $result = [ordered]@{
     HoldAction = $HoldAction
     Reason = $Reason
     Destination = $Destination
-    Keep = $Keep
-    AdoptExistingStorageRoots = [bool]$AdoptExistingStorageRoots
 }
 [IO.File]::WriteAllText($env:OSCAR_STORAGE_RELAY_CAPTURE, ($result | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
 '@
@@ -689,12 +736,10 @@ $result = [ordered]@{
         }
         $Command = 'status'
         $HoldAction = 'create'
-        $AdoptLegacyStorageRoots = $false
         $BackupId = $null; $Confirm = $null; $Before = $null; $RequestedBy = $null
         $Plan = $null; $Token = $null; $Generation = $null
         $Observation = $null; $StoreKey = $null; $IdScope = $null; $HoldId = $null
         $CreatedBy = $null; $ReleasedBy = $null
-        $Keep = 7
         $Reason = "quoted `"value`"`r`nwith `$@ --command -c"
         $Destination = 'C:\relay path\folder with spaces'
         $positiveReason = $Reason
@@ -752,9 +797,9 @@ $result = [ordered]@{
         }
     }
     Assert-True ($relayFixture.Program -ceq 'powershell.exe' -and
-        $relayFixture.Arguments.Count -eq 7 -and
-        (($relayFixture.Arguments[0..5] -join [char]0) -ceq
-            (@('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand') -join [char]0)) -and
+        $relayFixture.Arguments.Count -eq 9 -and
+        (($relayFixture.Arguments[0..7] -join [char]0) -ceq
+            (@('-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-ExecutionPolicy', 'Bypass', '-EncodedCommand') -join [char]0)) -and
         -not ($relayFixture.Arguments -contains '-File') -and
         -not (($relayFixture.Arguments -join [char]0).Contains($relayFixture.Reason)) -and
         -not (($relayFixture.Arguments -join [char]0).Contains($relayFixture.Destination))) `
@@ -764,7 +809,6 @@ $result = [ordered]@{
         $relayFixture.Captured.HoldAction -ceq 'create' -and
         $relayFixture.Captured.Reason -ceq $relayFixture.Reason -and
         $relayFixture.Captured.Destination -ceq $relayFixture.Destination -and
-        $relayFixture.Captured.Keep -eq 7 -and
         $relayFixture.RestoredRelay -ceq 'preserved-parent-value') `
         'Windows setup-to-storage Base64/JSON relay did not preserve exact typed values or restore its environment.'
     Assert-True ($relayFixture.SchemaRejected -and $relayFixture.ChildFailurePropagated -and
@@ -1809,6 +1853,61 @@ public static class OscarLongPathTestHelper {
     Assert-True ($hostPrepText.Contains('$xidSql | & docker exec -i $pgCid sh -c')) 'configure-windows-host.ps1 must pipe XID SQL via stdin so PowerShell 5.1 native argument quoting cannot strip embedded quotes.'
     Assert-True (-not $hostPrepText.Contains('cat /run/secrets/')) 'configure-windows-host.ps1 must not invoke GNU cat on /run/secrets/ under Docker Desktop WSL 2 9p; use POSIX shell read -r instead.'
     Assert-True ($hostPrepText.Contains('IFS= read -r PGPASSWORD < /run/secrets/postgres_bootstrap_password')) 'configure-windows-host.ps1 must read postgres_bootstrap_password via POSIX built-in read -r.'
+
+    # Verify PostgreSQL 19 + PostGIS 3.7 native versioned PGDATA layout, gateway MQTT streaming,
+    # and side-by-side major-upgrade guards in PowerShell 5.1.
+    $postgisDockerfileText = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\postgis\Dockerfile'))
+    $initExtText = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\postgis\init-extensions.sql'))
+    $gatewayConfText = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\docker\gateway\default.conf'))
+    Assert-True ($postgisDockerfileText.Contains('FROM postgis/postgis:19-3.7@sha256:')) 'postgis/Dockerfile must pin postgis/postgis:19-3.7 by digest.'
+    Assert-True ($postgisDockerfileText.Contains('ENV PGDATA=/var/lib/postgresql/19/docker')) 'postgis/Dockerfile must use native versioned PGDATA=/var/lib/postgresql/19/docker.'
+    Assert-True ($postgisDockerfileText.Contains('/usr/local/bin/oscar-upgrade-pg-cluster')) 'postgis/Dockerfile must install /usr/local/bin/oscar-upgrade-pg-cluster.'
+    Assert-True (-not $initExtText.Contains('postgis_tiger_geocoder')) 'postgis/init-extensions.sql must not install retired postgis_tiger_geocoder.'
+    Assert-True ($composeText.Contains('- postgres_data:/var/lib/postgresql')) 'compose.yaml must mount postgres_data directly at /var/lib/postgresql.'
+    Assert-True (-not $composeText.Contains('postgres_data:/var/lib/postgresql/data')) 'compose.yaml must not keep pre-4.0 flat /var/lib/postgresql/data mount.'
+    Assert-True (-not $composeText.Contains('/var/lib/postgresql:rw,noexec,nosuid,nodev')) 'compose.yaml must not keep obsolete /var/lib/postgresql tmpfs mask.'
+    Assert-True ($gatewayConfText.Contains('location ^~ /sensorhub/mqtt')) 'gateway default.conf must declare explicit unbuffered /sensorhub/mqtt WebSocket location.'
+    Assert-True ($gatewayConfText.Contains('keepalive 128;')) 'gateway default.conf must configure keepalive 128 on oscar_backend.'
+
+    function Get-PostgresImage { return 'oscar-postgis:test' }
+    function Assert-LocalImage([string]$Image) { }
+    function Get-PostgresImageMajorVersion([string]$Image) { return '19' }
+    function Get-PostgresVolumeMajorVersion([string]$HelperImage, [string]$VolumeName = 'oscar_postgres_data') { return '19' }
+    $noopResult = Invoke-PostgresMajorUpgradeIfNeeded
+    Assert-True ($null -eq $noopResult) 'Invoke-PostgresMajorUpgradeIfNeeded must return null no-op when already at target major version.'
+    function Get-PostgresVolumeMajorVersion([string]$HelperImage, [string]$VolumeName = 'oscar_postgres_data') { return '20' }
+    $downgradeRejected = $false
+    try {
+        [void](Invoke-PostgresMajorUpgradeIfNeeded)
+    } catch {
+        $downgradeRejected = $_.Exception.Message.Contains('Refusing downgrade')
+    }
+    Assert-True $downgradeRejected 'Invoke-PostgresMajorUpgradeIfNeeded must fail closed when PG_VERSION is newer than target image.'
+    function Get-PostgresVolumeMajorVersion([string]$HelperImage, [string]$VolumeName = 'oscar_postgres_data') { return 'LEGACY_FLAT_LAYOUT' }
+    $flatLayoutRejected = $false
+    try {
+        [void](Invoke-PostgresMajorUpgradeIfNeeded)
+    } catch {
+        $flatLayoutRejected = $_.Exception.Message.Contains('pre-4.0 flat layout')
+    }
+    Assert-True $flatLayoutRejected 'Invoke-PostgresMajorUpgradeIfNeeded must fail closed on pre-4.0 flat PGDATA layouts.'
+
+    # Verify OSCAR 4.0.0 >= 4.0.0 upgrade floor guard in oscar-setup.ps1
+    & {
+        $script:MockSourceVersion = '3.12.2'
+        function Get-ConfiguredEnvValue([string]$Key) { return $script:MockSourceVersion }
+        function Get-ReleaseVersion { return '4.0.0' }
+        foreach ($unsupported in @('3.5.0', '3.8.0', '3.12.2', '')) {
+            $script:MockSourceVersion = $unsupported
+            $rejected = $false
+            try { Assert-UpgradeSourceVersionSupported } catch { $rejected = $_.Exception.Message.Contains('require an existing OSCAR 4.0.0 or newer deployment') }
+            Assert-True $rejected "Assert-UpgradeSourceVersionSupported did not reject pre-4.0 version '$unsupported'."
+        }
+        foreach ($supported in @('4.0.0', '4.1.0', '5.0.0')) {
+            $script:MockSourceVersion = $supported
+            Assert-UpgradeSourceVersionSupported
+        }
+    }
 
     Write-Host 'OSCAR Windows PowerShell 5.1 storage safety tests passed.' -ForegroundColor Green
 } finally {

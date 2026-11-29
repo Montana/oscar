@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('backup', 'backup-verify', 'backup-prune', 'restore', 'prepare-directories', 'upgrade-state', 'archive', 'help')]
+    [ValidateSet('backup', 'backup-verify', 'restore', 'prepare-directories', 'upgrade-state', 'archive', 'help')]
     [string]$Command = 'help',
     [string]$Action = 'status',
     [string]$HoldAction = 'list',
@@ -18,10 +18,7 @@ param(
     [string]$HoldId,
     [string]$Reason,
     [string]$CreatedBy,
-    [string]$ReleasedBy,
-    [switch]$AdoptExistingStorageRoots,
-    [ValidateRange(1, 10000)]
-    [int]$Keep = 0
+    [string]$ReleasedBy
 )
 
 Set-StrictMode -Version 2.0
@@ -1210,42 +1207,15 @@ function Test-ValidDeploymentId([string]$Value) {
     return $Value -cmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 }
 
-function Get-AdoptionReceiptValue([string]$Name) {
-    $receipt = Join-Path $ScriptRoot '.oscar-volume-adoption'
-    if (-not (Test-Path -LiteralPath $receipt -PathType Leaf)) { return $null }
-    $matches = @([IO.File]::ReadAllLines($receipt) | Where-Object { $_ -match "^$([Regex]::Escape($Name))=" })
-    if ($matches.Count -ne 1) { return $null }
-    return $matches[0].Substring($matches[0].IndexOf('=') + 1)
-}
-
-function Test-VolumeAdoptionReceipt([string]$DeploymentId) {
-    $receipt = Join-Path $ScriptRoot '.oscar-volume-adoption'
-    if (-not (Test-Path -LiteralPath $receipt -PathType Leaf)) { return $false }
-    $item = Get-Item -LiteralPath $receipt
-    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
-    $lines = @([IO.File]::ReadAllLines($receipt))
-    if ($lines.Count -ne 6 -or @($lines | Where-Object { $_ -ceq 'format=oscar-volume-adoption' }).Count -ne 1 -or
-        @($lines | Where-Object { $_ -ceq 'version=1' }).Count -ne 1 -or
-        @($lines | Where-Object { $_ -match '^adopted_at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' }).Count -ne 1 -or
-        (Get-AdoptionReceiptValue 'deployment_id') -cne $DeploymentId) { return $false }
-    $stateCreated = Get-DockerVolumeCreatedAt 'oscar_oscar_state'
-    $postgresCreated = Get-DockerVolumeCreatedAt 'oscar_postgres_data'
-    return $stateCreated -and $postgresCreated -and
-        (Get-AdoptionReceiptValue 'oscar_state_created_at') -ceq $stateCreated -and
-        (Get-AdoptionReceiptValue 'postgres_data_created_at') -ceq $postgresCreated
-}
-
 function Assert-DeploymentVolumeOwnership {
     $deploymentId = Get-EnvValue 'OSCAR_DEPLOYMENT_ID' ''
-    if (-not (Test-ValidDeploymentId $deploymentId)) { Fail 'OSCAR_DEPLOYMENT_ID is missing or invalid; run the release upgrade ownership preflight before storage administration.' }
+    if (-not (Test-ValidDeploymentId $deploymentId)) { Fail 'OSCAR_DEPLOYMENT_ID is missing or invalid; run the release initialization or upgrade preflight before storage administration.' }
     foreach ($volume in @('oscar_oscar_state', 'oscar_postgres_data')) {
         if (-not (Test-DockerVolume $volume)) { Fail "Required Docker volume is missing: $volume." }
     }
     $stateLabel = Get-VolumeDeploymentLabel 'oscar_oscar_state'
     $postgresLabel = Get-VolumeDeploymentLabel 'oscar_postgres_data'
     if ($stateLabel -ceq $deploymentId -and $postgresLabel -ceq $deploymentId) { return }
-    if ($stateLabel -ceq $postgresLabel -and (-not $stateLabel -or $stateLabel -ceq 'uninitialized') -and
-        (Test-VolumeAdoptionReceipt $deploymentId)) { return }
     Fail 'OSCAR named volumes do not match this deployment identity. No storage operation was performed.'
 }
 
@@ -1772,7 +1742,7 @@ function Protect-DockerReadableAdministratorFile([string]$Path) {
     Assert-AdministratorFile $Path 'Docker-readable administrator file'
 }
 
-function Initialize-StorageDirectories([switch]$AdoptExisting) {
+function Initialize-StorageDirectories {
     Assert-Administrator
     $includeBackup = (Get-ValidatedBackupMode) -ceq 'single'
     Assert-StorageRootShapes -IncludeBackup:$includeBackup
@@ -1785,16 +1755,14 @@ function Initialize-StorageDirectories([switch]$AdoptExisting) {
     Assert-StorageRootsReady -IncludeBackup:$includeBackup
     $roots = ,@($ArchiveDirectory, 'archive')
     if ($includeBackup) { $roots += ,@($BackupDirectory, 'backup') }
-    # Preflight every root before claiming any one of them so a foreign/swapped
-    # marker or an unacknowledged nonempty legacy root cannot cause a partial claim.
+    # Preflight every root before claiming any one of them so a foreign, swapped,
+    # or unclaimed nonempty root cannot cause a partial claim.
     foreach ($entry in $roots) {
         $marker = Join-Path $entry[0] '.oscar-storage-root'
         if (Test-Path -LiteralPath $marker) {
-            # Authenticate the protected marker before normalizing a root ACL
-            # left in the exact temporary state of an interrupted operation.
             Assert-StorageRootIdentity $entry[0] $entry[1] -AllowDirectoryAclRepair
-        } elseif (@(Get-ChildItem -LiteralPath $entry[0] -Force).Count -gt 0 -and -not $AdoptExisting) {
-            Fail "Nonempty $($entry[1]) storage root is unclaimed. Re-run setup with the explicit legacy-storage-root adoption option after verifying this path: $($entry[0])"
+        } elseif (@(Get-ChildItem -LiteralPath $entry[0] -Force).Count -gt 0) {
+            Fail "Nonempty $($entry[1]) storage root is unclaimed and has no .oscar-storage-root identity marker: $($entry[0])"
         }
     }
     foreach ($entry in $roots) {
@@ -1804,53 +1772,458 @@ function Initialize-StorageDirectories([switch]$AdoptExisting) {
     foreach ($entry in $roots) {
         $marker = Join-Path $entry[0] '.oscar-storage-root'
         if (-not (Test-Path -LiteralPath $marker)) {
-            $isNonempty = @(Get-ChildItem -LiteralPath $entry[0] -Force).Count -gt 0
-            Write-StorageRootIdentity $entry[0] $entry[1] $(if ($isNonempty) { 'explicit-existing' } else { 'new' })
-            if ($isNonempty) { Write-Host "Adopted existing $($entry[1]) storage root for this deployment: $($entry[0])" -ForegroundColor Yellow }
+            Write-StorageRootIdentity $entry[0] $entry[1] 'new'
         }
     }
     Assert-StorageRootIdentities -IncludeBackup:$includeBackup
 }
 
+function Get-PostgresImageMajorVersion([string]$Image) {
+    $envLines = @(& docker image inspect $Image --format '{{range .Config.Env}}{{println .}}{{end}}' 2>$null)
+    if ($LASTEXITCODE -ne 0) { return '' }
+    foreach ($line in $envLines) {
+        $text = ([string]$line).Trim()
+        if ($text -match '^PG_MAJOR=([1-9][0-9]*)$') { return $Matches[1] }
+    }
+    return ''
+}
+
+function Get-PostgresContainerMajorVersion([string]$Container) {
+    # Inspect the container's own Config.Env rather than its .Image manifest:
+    # under Docker 29+ containerd image store, a same-tag rebuild can GC the
+    # old image manifest while the existing container is still running/stopped.
+    $envLines = @(& docker inspect $Container --format '{{range .Config.Env}}{{println .}}{{end}}' 2>$null)
+    if ($LASTEXITCODE -ne 0) { return '' }
+    foreach ($line in $envLines) {
+        $text = ([string]$line).Trim()
+        if ($text -match '^PG_MAJOR=([1-9][0-9]*)$') { return $Matches[1] }
+    }
+    return ''
+}
+
+function Get-PostgresVolumeMajorVersion([string]$HelperImage, [string]$VolumeName = 'oscar_postgres_data') {
+    $probe = @'
+if [ -f /var/lib/postgresql/PG_VERSION ]; then
+    printf 'LEGACY_FLAT_LAYOUT'
+    exit 0
+fi
+found=''
+count=0
+for ver_file in /var/lib/postgresql/[0-9]*/docker/PG_VERSION; do
+    [ -f "$ver_file" ] || continue
+    dir_major=${ver_file#/var/lib/postgresql/}
+    dir_major=${dir_major%%/docker/PG_VERSION}
+    file_major=$(tr -d '[:space:]' <"$ver_file")
+    if [ "$dir_major" != "$file_major" ]; then
+        printf 'MISMATCH:%s:%s' "$dir_major" "$file_major"
+        exit 0
+    fi
+    found=$file_major
+    count=$((count + 1))
+done
+if [ "$count" -gt 1 ]; then
+    printf 'MULTIPLE_CLUSTERS'
+elif [ "$count" -eq 1 ]; then
+    printf '%s' "$found"
+else
+    for rb in /var/lib/postgresql/.oscar-rollback-[0-9]*/docker/PG_VERSION; do
+        [ -f "$rb" ] || continue
+        rb_major=$(tr -d '[:space:]' <"$rb")
+        printf 'INTERRUPTED_UPGRADE:%s' "$rb_major"
+        exit 0
+    done
+fi
+'@
+    $out = @(Get-DockerShellInputOutput $probe @(
+        'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
+        '--security-opt', 'no-new-privileges', '--user', '999:999',
+        '--entrypoint', 'sh', '--volume', "${VolumeName}:/var/lib/postgresql:ro",
+        $HelperImage, '-seu'))
+    return (($out -join '').Trim())
+}
+
+function Find-LocalPostgresImageForMajor([string]$WantedMajor) {
+    $lines = @(& docker image ls --no-trunc --format '{{.ID}}|{{.Repository}}:{{.Tag}}' 2>$null)
+    if ($LASTEXITCODE -ne 0) { return '' }
+    $fallback = ''
+    foreach ($line in $lines) {
+        $parts = ([string]$line).Split('|', 2)
+        if ($parts.Count -ne 2 -or -not $parts[0]) { continue }
+        $id = $parts[0].Trim()
+        $ref = $parts[1].Trim()
+        if ((Get-PostgresImageMajorVersion $id) -cne $WantedMajor) { continue }
+        $envLines = @(& docker image inspect $id --format '{{range .Config.Env}}{{println .}}{{end}}' 2>$null)
+        $hasPostgis = $false
+        foreach ($ev in $envLines) {
+            if (([string]$ev).Trim() -match '^POSTGIS_MAJOR=.+$') { $hasPostgis = $true; break }
+        }
+        if (-not $hasPostgis) { continue }
+        if ($ref -match '(^|/)oscar-postgis:') { return $id }
+        if (-not $fallback) { $fallback = $id }
+    }
+    return $fallback
+}
+
+function Invoke-RollbackSideBySidePostgresUpgrade([string]$TargetMajor, [string]$ExpectedSourceMajor, [string]$HelperImage, [string]$DataVol = 'oscar_postgres_data') {
+    Write-Warning "Rolling back side-by-side PostgreSQL $ExpectedSourceMajor -> $TargetMajor upgrade (instant zero-copy rename restore of PG $ExpectedSourceMajor)..."
+    $rollbackScript = @'
+target_major=$1
+source_major=$2
+rm -rf -- "/var/lib/postgresql/$target_major"
+if [ -d "/var/lib/postgresql/.oscar-rollback-$source_major" ] && [ ! -e "/var/lib/postgresql/$source_major" ]; then
+    mv -- "/var/lib/postgresql/.oscar-rollback-$source_major" "/var/lib/postgresql/$source_major"
+fi
+sync -f /var/lib/postgresql 2>/dev/null || sync
+src_dir="/var/lib/postgresql/$source_major/docker"
+[ -f "$src_dir/PG_VERSION" ] && [ -f "$src_dir/global/pg_control" ] || {
+    echo "Source PostgreSQL cluster directory is incomplete after rollback: $src_dir" >&2
+    exit 1
+}
+actual=$(tr -d '[:space:]' <"$src_dir/PG_VERSION")
+[ "$actual" = "$source_major" ] || {
+    echo "Source PG_VERSION ($actual) does not match expected ($source_major) after rollback." >&2
+    exit 1
+}
+'@
+    Invoke-DockerShellInput $rollbackScript @(
+        'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
+        '--security-opt', 'no-new-privileges', '--user', '999:999',
+        '--entrypoint', 'sh', '--volume', "${DataVol}:/var/lib/postgresql",
+        $HelperImage, '-seu', $TargetMajor, $ExpectedSourceMajor)
+    Write-Warning "Zero-copy rollback complete: $DataVol retains untouched PostgreSQL $ExpectedSourceMajor cluster."
+}
+
+function Remove-SupersededPostgresMajorDir([string]$OldMajor, [string]$ExpectedTargetMajor, [string]$HelperImage, [string]$DataVol = 'oscar_postgres_data') {
+    $cleanupScript = @'
+old_major=$1
+target_major=$2
+[ "$old_major" != "$target_major" ] || exit 1
+tgt_ver="/var/lib/postgresql/$target_major/docker/PG_VERSION"
+[ -f "$tgt_ver" ] && [ "$(tr -d '[:space:]' <"$tgt_ver")" = "$target_major" ] || {
+    echo "Refusing to remove superseded PG $old_major: target PG $target_major is not verified." >&2
+    exit 1
+}
+rm -rf -- "/var/lib/postgresql/.oscar-rollback-$old_major" "/var/lib/postgresql/$old_major"
+sync -f /var/lib/postgresql 2>/dev/null || sync
+'@
+    Invoke-DockerShellInput $cleanupScript @(
+        'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
+        '--security-opt', 'no-new-privileges', '--user', '999:999',
+        '--entrypoint', 'sh', '--volume', "${DataVol}:/var/lib/postgresql",
+        $HelperImage, '-seu', $OldMajor, $ExpectedTargetMajor)
+}
+
+function Wait-PostgresContainerReady([string]$Container, [bool]$RequireMarker) {
+    $markerQuery = 'test -f "${PGDATA:?PGDATA is required}/.oscar-data-checksum-init"'
+    $startTimeQuery = @'
+PGPASSWORD=$(head -n 1 /run/secrets/postgres_bootstrap_password | tr -d '\r\n')
+export PGPASSWORD
+psql --set=ON_ERROR_STOP=1 --quiet --tuples-only --no-align \
+    --host=127.0.0.1 --port=5432 --username=oscar_bootstrap --dbname=gis \
+    --command 'SELECT pg_postmaster_start_time();'
+'@
+    for ($attempt = 1; $attempt -le 90; $attempt++) {
+        $running = ((@(& docker inspect --format '{{.State.Running}}' $Container 2>$null) -join '').Trim())
+        if ($running -cne 'true') {
+            & docker logs --tail 40 $Container 2>&1 | ForEach-Object { Write-Warning ([string]$_) }
+            return $false
+        }
+        if ($RequireMarker) {
+            $markerOk = $true
+            try { [void](Get-ExternalInputOutput (ConvertTo-ShellStdin $markerQuery) 'docker' @('exec', '-i', $Container, 'sh', '-seu')) } catch { $markerOk = $false }
+            if (-not $markerOk) { Start-Sleep -Seconds 1; continue }
+        }
+        & docker exec $Container pg_isready --host=127.0.0.1 --port=5432 --username=oscar_bootstrap --dbname=gis *> $null
+        if ($LASTEXITCODE -eq 0) {
+            $firstStart = ''
+            try { $firstStart = ((Get-ExternalInputOutput (ConvertTo-ShellStdin $startTimeQuery) 'docker' @('exec', '-i', $Container, 'sh', '-seu')) -join '').Trim() } catch { $firstStart = '' }
+            if ($firstStart) {
+                if (-not $RequireMarker) { return $true }
+                Start-Sleep -Seconds 2
+                $secondStart = ''
+                try { $secondStart = ((Get-ExternalInputOutput (ConvertTo-ShellStdin $startTimeQuery) 'docker' @('exec', '-i', $Container, 'sh', '-seu')) -join '').Trim() } catch { $secondStart = '' }
+                if ($secondStart -and $firstStart -ceq $secondStart) { return $true }
+            }
+        }
+        Start-Sleep -Seconds 1
+    }
+    & docker logs --tail 40 $Container 2>&1 | ForEach-Object { Write-Warning ([string]$_) }
+    return $false
+}
+
+function Invoke-PostgresMajorUpgradeIfNeeded {
+    $pgImage = Get-PostgresImage
+    Assert-LocalImage $pgImage
+    $targetMajor = Get-PostgresImageMajorVersion $pgImage
+    if (-not $targetMajor) { Fail "Could not determine PG_MAJOR from target PostGIS image: $pgImage" }
+
+    $clusterMajor = Get-PostgresVolumeMajorVersion $pgImage 'oscar_postgres_data'
+    if ($clusterMajor -ceq 'LEGACY_FLAT_LAYOUT') {
+        Fail "PostgreSQL data volume uses a pre-4.0 flat layout (/var/lib/postgresql/PG_VERSION). OSCAR 4.0.0+ requires a clean install ('oscar.bat init') using the native versioned PGDATA layout (/var/lib/postgresql/<major>/docker)."
+    }
+    if (-not $clusterMajor) {
+        Write-Host "PostgreSQL data volume is uninitialized; target PostgreSQL $targetMajor will initialize on startup."
+        return $null
+    }
+    if ($clusterMajor -notmatch '^[1-9][0-9]*$') {
+        Fail "PostgreSQL data volume contains an invalid or inconsistent versioned cluster layout: $clusterMajor"
+    }
+    if ([int]$clusterMajor -eq [int]$targetMajor) {
+        Write-Host "PostgreSQL cluster is already at major version $targetMajor; no major-version migration needed."
+        return $null
+    }
+    if ([int]$clusterMajor -gt [int]$targetMajor) {
+        Fail "PostgreSQL data volume is major version $clusterMajor, which is newer than target image major version $targetMajor. Refusing downgrade."
+    }
+
+    Write-Host "`n== Upgrading PostgreSQL cluster side-by-side from major version $clusterMajor to $targetMajor (zero-copy rollback-safe) ==" -ForegroundColor Cyan
+    $bootstrapPwFile = Join-Path $ScriptRoot 'secrets/postgres-bootstrap-password.txt'
+    $appPwFile = Join-Path $ScriptRoot 'secrets/oscar-db-password.txt'
+    if (-not (Test-Path -LiteralPath $bootstrapPwFile -PathType Leaf)) { Fail "Missing PostgreSQL bootstrap password secret: $bootstrapPwFile" }
+    if (-not (Test-Path -LiteralPath $appPwFile -PathType Leaf)) { Fail "Missing OSCAR database password secret: $appPwFile" }
+
+    $sourceCid = ''
+    $sourceImage = ''
+    $sourceWasRunning = $false
+    $ephemeralSourceCid = ''
+    $existingPgCid = ''
+    $existingIds = @(& docker ps -aq --filter label=com.docker.compose.project=oscar --filter label=com.docker.compose.service=postgres --filter label=com.docker.compose.oneoff=False 2>$null | Where-Object { $_ })
+    if ($existingIds.Count -ge 1) {
+        $existingPgCid = ([string]$existingIds[0]).Trim()
+        if ((Get-PostgresContainerMajorVersion $existingPgCid) -ceq $clusterMajor) {
+            $sourceCid = $existingPgCid
+        }
+    }
+
+    $ts = [DateTime]::UtcNow.ToString('yyyyMMddHHmmss')
+    $stageVol = "oscar_pg_upgrade_stage_${ts}_$PID"
+    $targetCid = "oscar-pg-upgrade-target-${ts}-$PID"
+    $rollbackArmed = $false
+
+    try {
+        if ($sourceCid) {
+            $isRunning = ((@(& docker inspect --format '{{.State.Running}}' $sourceCid 2>$null) -join '').Trim())
+            if ($isRunning -ceq 'true') {
+                $sourceWasRunning = $true
+                Write-Host "Using running PostgreSQL $clusterMajor container ($($sourceCid.Substring(0, [Math]::Min(12, $sourceCid.Length)))) for logical export..."
+            } else {
+                Write-Host "Starting existing PostgreSQL $clusterMajor container ($($sourceCid.Substring(0, [Math]::Min(12, $sourceCid.Length)))) for logical export..."
+                Invoke-External 'docker' @('start', $sourceCid) | Out-Null
+            }
+        } else {
+            if ($existingPgCid) {
+                $existingRunning = ((@(& docker inspect --format '{{.State.Running}}' $existingPgCid 2>$null) -join '').Trim())
+                if ($existingRunning -ceq 'true') {
+                    Invoke-External 'docker' @('stop', '--timeout', '60', $existingPgCid) | Out-Null
+                }
+            }
+            Invoke-DockerShellInput 'if [ -e "/var/lib/postgresql/$1/docker/postmaster.pid" ]; then echo "Refusing to start temporary PostgreSQL engine while postmaster.pid is still present." >&2; exit 1; fi' @(
+                'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
+                '--security-opt', 'no-new-privileges', '--user', '999:999',
+                '--entrypoint', 'sh', '--volume', 'oscar_postgres_data:/var/lib/postgresql:ro',
+                $pgImage, '-seu', $clusterMajor)
+            $sourceImage = Find-LocalPostgresImageForMajor $clusterMajor
+            if (-not $sourceImage) {
+                Fail "PostgreSQL data volume is major version $clusterMajor, target is $targetMajor, and neither a PG $clusterMajor container nor a local PG $clusterMajor PostGIS image is available. Preserve oscar_postgres_data, load or start the prior PG $clusterMajor OSCAR release image, and retry upgrade."
+            }
+            $ephemeralSourceCid = "oscar-pg-upgrade-src-${ts}-$PID"
+            Write-Host "Starting temporary PostgreSQL $clusterMajor engine for logical export..."
+            Invoke-External 'docker' @(
+                'run', '--detach', '--name', $ephemeralSourceCid, '--network', 'none', '--read-only',
+                '--user', '999:999', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--shm-size', '256m',
+                '--tmpfs', '/tmp:rw,noexec,nosuid,nodev',
+                '--tmpfs', '/var/run/postgresql:rw,noexec,nosuid,nodev,uid=999,gid=999,mode=0770',
+                '--env', "PGDATA=/var/lib/postgresql/${clusterMajor}/docker",
+                '--volume', 'oscar_postgres_data:/var/lib/postgresql',
+                '--volume', "${bootstrapPwFile}:/run/secrets/postgres_bootstrap_password:ro",
+                $sourceImage, 'postgres', '--archive_mode=off') | Out-Null
+            $sourceCid = $ephemeralSourceCid
+        }
+
+        if (-not (Wait-PostgresContainerReady $sourceCid $false)) {
+            Fail "Source PostgreSQL $clusterMajor engine did not become ready for logical export."
+        }
+
+        Invoke-External 'docker' @('volume', 'create', $stageVol) | Out-Null
+        # Mount the fresh empty stage volume once at /var/lib/postgresql so Docker's
+        # copy-up automatically inherits postgres:postgres (999:999) mode 0700 with zero root helpers.
+        Invoke-DockerShellInput 'find /var/lib/postgresql -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; test -w /var/lib/postgresql' @(
+            'run', '--rm', '--network', 'none', '--read-only', '--user', '999:999',
+            '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--entrypoint', 'sh',
+            '--volume', "${stageVol}:/var/lib/postgresql", $pgImage, '-seu')
+
+        $spaceCheck = @'
+source_major=$1
+used_kb=$(du -sk "/var/lib/postgresql/$source_major" | awk '{print $1}')
+avail_data_kb=$(df -Pk /var/lib/postgresql | awk 'NR==2 {print $4}')
+avail_stage_kb=$(df -Pk /stage | awk 'NR==2 {print $4}')
+avail_kb=$avail_data_kb
+[ "$avail_stage_kb" -lt "$avail_kb" ] && avail_kb=$avail_stage_kb
+need_kb=$((used_kb * 3))
+[ "$need_kb" -lt 1048576 ] && need_kb=1048576
+if [ "$avail_kb" -lt "$need_kb" ]; then
+    printf 'Insufficient free space for side-by-side PostgreSQL upgrade: need %s KiB, available %s KiB.\n' "$need_kb" "$avail_kb" >&2
+    exit 1
+fi
+printf 'PostgreSQL upgrade space check passed: cluster=%s KiB, required=%s KiB, available=%s KiB.\n' "$used_kb" "$need_kb" "$avail_kb"
+'@
+        Invoke-DockerShellInput $spaceCheck @(
+            'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
+            '--security-opt', 'no-new-privileges', '--user', '999:999',
+            '--entrypoint', 'sh', '--volume', 'oscar_postgres_data:/var/lib/postgresql:ro',
+            '--volume', "${stageVol}:/stage", $pgImage, '-seu', $clusterMajor)
+
+        Invoke-External 'docker' @(
+            'run', '--rm', '--network', "container:$sourceCid", '--read-only',
+            '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+            '--tmpfs', '/tmp:rw,noexec,nosuid,nodev', '--user', '999:999',
+            '--entrypoint', '/usr/local/bin/oscar-upgrade-pg-cluster',
+            '--volume', "${stageVol}:/stage",
+            '--volume', "${bootstrapPwFile}:/run/secrets/postgres_bootstrap_password:ro",
+            $pgImage, 'dump', $clusterMajor, '/stage') | Out-Host
+
+        Write-Host "Stopping PostgreSQL $clusterMajor cleanly before initializing side-by-side PostgreSQL $targetMajor..."
+        Invoke-External 'docker' @('stop', '--timeout', '60', $sourceCid) | Out-Null
+        if ($ephemeralSourceCid) {
+            & docker rm -f $ephemeralSourceCid *> $null
+            $ephemeralSourceCid = ''
+        }
+
+        $stillRunningPg = @(& docker ps -q --filter label=com.docker.compose.project=oscar --filter label=com.docker.compose.service=postgres --filter label=com.docker.compose.oneoff=False 2>$null | Where-Object { $_ })
+        if ($stillRunningPg.Count -gt 0) {
+            Fail "Refusing to initialize side-by-side PostgreSQL $targetMajor while source PostgreSQL container is still running: $($stillRunningPg -join ',')"
+        }
+
+        $rollbackArmed = $true
+
+        Write-Host "Initializing side-by-side PostgreSQL $targetMajor cluster at /var/lib/postgresql/$targetMajor/docker (data_checksums=on, scram-sha-256)..."
+        $prepareTargetScript = @'
+source_major=$1
+target_major=$2
+[ ! -e "/var/lib/postgresql/$source_major/docker/postmaster.pid" ] || {
+    echo 'Refusing to proceed: source postmaster.pid is still present.' >&2
+    exit 1
+}
+[ -f "/var/lib/postgresql/$source_major/docker/PG_VERSION" ] &&
+[ "$(tr -d '[:space:]' <"/var/lib/postgresql/$source_major/docker/PG_VERSION")" = "$source_major" ] || {
+    echo 'Source PostgreSQL cluster PG_VERSION verification failed.' >&2
+    exit 1
+}
+rm -rf -- "/var/lib/postgresql/$target_major" "/var/lib/postgresql/.oscar-rollback-$source_major"
+mv -- "/var/lib/postgresql/$source_major" "/var/lib/postgresql/.oscar-rollback-$source_major"
+install -d -m 0700 "/var/lib/postgresql/$target_major" "/var/lib/postgresql/$target_major/docker"
+sync -f /var/lib/postgresql 2>/dev/null || sync
+'@
+        Invoke-DockerShellInput $prepareTargetScript @(
+            'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
+            '--security-opt', 'no-new-privileges', '--user', '999:999',
+            '--entrypoint', 'sh', '--volume', 'oscar_postgres_data:/var/lib/postgresql',
+            $pgImage, '-seu', $clusterMajor, $targetMajor)
+
+        Invoke-External 'docker' @(
+            'run', '--detach', '--name', $targetCid, '--network', 'none', '--read-only',
+            '--user', '999:999', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--shm-size', '256m',
+            '--tmpfs', '/tmp:rw,noexec,nosuid,nodev',
+            '--tmpfs', '/var/run/postgresql:rw,noexec,nosuid,nodev,uid=999,gid=999,mode=0770',
+            '--env', "PGDATA=/var/lib/postgresql/${targetMajor}/docker",
+            '--env', 'POSTGRES_DB=gis',
+            '--env', 'POSTGRES_USER=oscar_bootstrap',
+            '--env', 'POSTGRES_PASSWORD_FILE=/run/secrets/postgres_bootstrap_password',
+            '--env', 'OSCAR_DB_PASSWORD_FILE=/run/secrets/oscar_db_password',
+            '--env', 'POSTGRES_INITDB_ARGS=--data-checksums --auth-local=scram-sha-256 --auth-host=scram-sha-256 -c max_parallel_workers_per_gather=0 -c max_parallel_workers=0',
+            '--volume', 'oscar_postgres_data:/var/lib/postgresql',
+            '--volume', "${bootstrapPwFile}:/run/secrets/postgres_bootstrap_password:ro",
+            '--volume', "${appPwFile}:/run/secrets/oscar_db_password:ro",
+            $pgImage, 'postgres',
+            '--password_encryption=scram-sha-256',
+            '--max_connections=100',
+            '--shared_buffers=512MB',
+            '--max_wal_size=4GB',
+            '--archive_mode=off',
+            '--shared_preload_libraries=pg_stat_statements') | Out-Null
+
+        if (-not (Wait-PostgresContainerReady $targetCid $true)) {
+            Fail "Target PostgreSQL $targetMajor container failed initialization."
+        }
+
+        if ($env:OSCAR_TEST_FAIL_PG_UPGRADE_AFTER_INIT -ceq '1') {
+            Fail 'Simulated PostgreSQL major-upgrade failure (OSCAR_TEST_FAIL_PG_UPGRADE_AFTER_INIT=1) to prove automatic zero-copy rollback.'
+        }
+
+        Invoke-External 'docker' @(
+            'run', '--rm', '--network', "container:$targetCid", '--read-only',
+            '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+            '--tmpfs', '/tmp:rw,noexec,nosuid,nodev', '--user', '999:999',
+            '--entrypoint', '/usr/local/bin/oscar-upgrade-pg-cluster',
+            '--volume', "${stageVol}:/stage",
+            '--volume', "${bootstrapPwFile}:/run/secrets/postgres_bootstrap_password:ro",
+            '--volume', "${appPwFile}:/run/secrets/oscar_db_password:ro",
+            $pgImage, 'restore', '/stage') | Out-Host
+
+        Invoke-External 'docker' @('stop', '--timeout', '60', $targetCid) | Out-Null
+        & docker rm -f $targetCid *> $null
+
+        Invoke-DockerShellInput '[ -f "/var/lib/postgresql/$1/docker/PG_VERSION" ] && [ "$(tr -d "[:space:]" <"/var/lib/postgresql/$1/docker/PG_VERSION")" = "$1" ]' @(
+            'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
+            '--security-opt', 'no-new-privileges', '--user', '999:999',
+            '--entrypoint', 'sh', '--volume', 'oscar_postgres_data:/var/lib/postgresql:ro',
+            $pgImage, '-seu', $targetMajor)
+
+        $rollbackArmed = $false
+        return [pscustomobject]@{
+            StageVolume = $stageVol
+            SourceMajor = $clusterMajor
+            TargetMajor = $targetMajor
+            PostgresImage = $pgImage
+        }
+    } catch {
+        & docker rm -f $targetCid *> $null
+        if ($ephemeralSourceCid) { & docker rm -f $ephemeralSourceCid *> $null }
+        if ($rollbackArmed) {
+            try {
+                Invoke-RollbackSideBySidePostgresUpgrade $targetMajor $clusterMajor $pgImage 'oscar_postgres_data'
+                if ($sourceWasRunning -and $sourceCid -and -not $ephemeralSourceCid) {
+                    & docker start $sourceCid *> $null
+                }
+            } catch {
+                Write-Warning "PostgreSQL rollback encountered an error: $($_.Exception.Message)"
+            }
+        }
+        & docker volume rm -f $stageVol *> $null
+        throw
+    }
+}
+
 function Invoke-UpgradePersistentState {
     # Keep the deployment-scoped storage-administration lock for the complete
-    # offline transition. Backup/restore cannot enter after OSCAR stops but
-    # before the index is durable and the application is running again.
+    # offline transition so backups/restores cannot interleave during upgrade.
     Write-Host "`n== Preparing persistent OSCAR state for this release ==" -ForegroundColor Cyan
     Invoke-Compose @('stop', 'gateway')
     Invoke-Compose @('stop', 'oscar')
 
-    $legacyCleanup = @'
-umask 077
-if [ -e /state/backups ] || [ -L /state/backups ]; then
-    [ -d /state/backups ] && [ ! -L /state/backups ] || {
-        echo "Legacy embedded backup path is not a regular directory." >&2; exit 1;
-    }
-    rmdir -- /state/backups || {
-        echo "Legacy embedded /var/lib/oscar/backups is nonempty. Preserve or export its contents, explicitly empty that non-authoritative volume path, then retry upgrade." >&2
-        exit 1
-    }
-fi
-'@
-    [void](Get-DockerShellInputOutput $legacyCleanup @(
-        'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
-        '--security-opt', 'no-new-privileges', '--user', '10001:10001',
-        '--entrypoint', 'sh', '--volume', 'oscar_oscar_state:/state',
-        (Get-OscarImage), '-seu'))
-
-    Write-Host "`n== Migrating daily-file lifecycle index ==" -ForegroundColor Cyan
-    $migration = @'
-umask 077
-exec java -cp '/opt/oscar/lib/*' com.botts.impl.service.dailyfile.DailyFileJournalIndexMigration --config /var/lib/oscar/config.json
-'@
-    [void](Get-ComposeShellInputOutput $migration @(
-        'run', '--rm', '--no-deps', '--user', '10001:10001',
-        '--entrypoint', 'sh', 'oscar', '-seu'))
+    $pgUpgrade = Invoke-PostgresMajorUpgradeIfNeeded
 
     Invoke-Compose @('config', '--quiet')
     # Clean-directory upgrades change every release-local bind source. Recreate
     # all services without renewing named volumes while the lock is still held.
-    Invoke-Compose @('up', '--detach', '--force-recreate', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '240')
+    try {
+        Invoke-Compose @('up', '--detach', '--force-recreate', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '240')
+    } catch {
+        if ($null -ne $pgUpgrade) {
+            Write-Warning "Release startup failed after PostgreSQL $($pgUpgrade.SourceMajor) -> $($pgUpgrade.TargetMajor) upgrade; performing instant zero-copy rollback."
+            try { Stop-DeploymentOrdered } catch {}
+            try { Invoke-RollbackSideBySidePostgresUpgrade $pgUpgrade.TargetMajor $pgUpgrade.SourceMajor $pgUpgrade.PostgresImage 'oscar_postgres_data' } catch {}
+            & docker volume rm -f $pgUpgrade.StageVolume *> $null
+        }
+        throw
+    }
+
+    if ($null -ne $pgUpgrade) {
+        Remove-SupersededPostgresMajorDir $pgUpgrade.SourceMajor $pgUpgrade.TargetMajor $pgUpgrade.PostgresImage 'oscar_postgres_data'
+        & docker volume rm -f $pgUpgrade.StageVolume *> $null
+        Write-Host "PostgreSQL major-version upgrade $($pgUpgrade.SourceMajor) -> $($pgUpgrade.TargetMajor) verified and active across all services (superseded PG $($pgUpgrade.SourceMajor) directory removed)." -ForegroundColor Green
+        Write-Host "Note: physical pg_basebackup snapshots from PostgreSQL $($pgUpgrade.SourceMajor) are tied to that major version; take a fresh backup after upgrade if backups are enabled." -ForegroundColor Yellow
+    }
 }
 
 function Write-Checksums([string]$Root) {
@@ -2371,7 +2744,7 @@ rm -f /tmp/secrets.tar.gz
         '.dockerignore', '.env.example', 'DEPLOYMENT.md', 'QUICKSTART.md', 'compose.yaml',
         'docker/gateway/default.conf', 'docker/oscar/archive-object-helper.sh', 'docker/oscar/atomic-publish.c', 'docker/oscar/Dockerfile', 'docker/oscar/entrypoint.sh',
         'oscar-setup.ps1', 'oscar-setup.sh', 'oscar-storage.ps1', 'oscar-storage.sh', 'oscar.bat', 'oscar.sh',
-        'postgis/Dockerfile', 'postgis/archive-wal.sh', 'postgis/merge-wal-restore.sh', 'postgis/prepare-restore.sh', 'postgis/init-app-role.sh', 'postgis/init-extensions.sql', 'validate-storage-archive.sh'
+        'postgis/Dockerfile', 'postgis/archive-wal.sh', 'postgis/merge-wal-restore.sh', 'postgis/prepare-restore.sh', 'postgis/upgrade-pg-cluster.sh', 'postgis/init-app-role.sh', 'postgis/init-extensions.sql', 'validate-storage-archive.sh'
     )
     $releaseConfigArchive = Join-Path $work 'release-config.tar.gz'
     [IO.File]::WriteAllBytes($releaseConfigArchive, [byte[]]@())
@@ -2898,11 +3271,6 @@ function Invoke-SingleBackupRecoveryCleanup {
     }
 }
 
-function Remove-ExpiredBackups([int]$RequestedKeep) {
-    Assert-BackupModeEnabled
-    Fail 'backup-prune is retired in OSCAR_BACKUP_MODE=single; a successful backup atomically commits CURRENT and then removes only authenticated non-current snapshots.'
-}
-
 function Get-RestoreLocalEnvironmentKeys {
     return @(
         'OSCAR_DEPLOYMENT_ID',
@@ -3100,11 +3468,19 @@ function Clear-RestoreRecoverySettings {
 }
 
 function Assert-RestoreSettingsRemovedFromDataVolume {
-    $script = 'test ! -e /data/recovery.signal; test ! -e /data/standby.signal; test ! -e /data/postgresql.auto.conf || ! grep -Eq "^[[:space:]]*(restore_command|recovery_target|recovery_target_timeline|recovery_target_action)[[:space:]]*=" /data/postgresql.auto.conf'
+    $pgImage = Get-PostgresImage
+    $targetMajor = Get-PostgresImageMajorVersion $pgImage
+    if (-not $targetMajor) { Fail "Could not determine PG_MAJOR from release PostGIS image: $pgImage" }
+    $script = @'
+pgdata="/var/lib/postgresql/$1/docker"
+test ! -e "$pgdata/recovery.signal"
+test ! -e "$pgdata/standby.signal"
+test ! -e "$pgdata/postgresql.auto.conf" || ! grep -Eq '^[[:space:]]*(restore_command|recovery_target|recovery_target_timeline|recovery_target_action)[[:space:]]*=' "$pgdata/postgresql.auto.conf"
+'@
     Invoke-DockerShellInput $script @(
         'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
         '--security-opt', 'no-new-privileges', '--user', '999:999', '--entrypoint', 'sh',
-        '--volume', 'oscar_postgres_data:/data:ro', (Get-PostgresImage), '-seu')
+        '--volume', 'oscar_postgres_data:/var/lib/postgresql:ro', $pgImage, '-seu', $targetMajor)
 }
 
 function Confirm-CleanRestoredPostgresRuntime([UInt64]$ExpectedTimeline, [string]$ExpectedEpochId) {
@@ -3221,8 +3597,23 @@ function Restore-Backup([string]$Id, [string]$Confirmation) {
         Copy-Item -LiteralPath (Join-Path $ScriptRoot '.env'), (Join-Path $ScriptRoot 'secrets'), (Join-Path $ScriptRoot 'tls') -Destination $safety -Recurse -Force
         Assert-DeploymentVolumeOwnership
         Stop-DeploymentOrdered
-        $preparePostgres = 'find /data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; cp -a /restore-source/. /data/; exec /usr/local/bin/oscar-prepare-restore /data'
-        $sourceTimelineOutput = Get-DockerShellInputOutput $preparePostgres @('run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '999:999', '--entrypoint', 'sh', '--volume', 'oscar_postgres_data:/data', '--volume', "$(Join-Path $restoreStage 'postgres'):/restore-source:ro", (Get-PostgresImage), '-seu')
+        $pgImage = Get-PostgresImage
+        $targetMajor = Get-PostgresImageMajorVersion $pgImage
+        if (-not $targetMajor) { Fail "Could not determine PG_MAJOR from release PostGIS image: $pgImage" }
+        $preparePostgres = @'
+target_major=$1
+[ -f /restore-source/PG_VERSION ] || { echo 'Restored PostgreSQL backup is missing PG_VERSION.' >&2; exit 1; }
+backup_major=$(tr -d '[:space:]' </restore-source/PG_VERSION)
+[ "$backup_major" = "$target_major" ] || {
+    printf 'Backup PostgreSQL major (%s) does not match release PostgreSQL major (%s).\n' "$backup_major" "$target_major" >&2
+    exit 1
+}
+find /var/lib/postgresql -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+install -d -m 0700 "/var/lib/postgresql/$target_major" "/var/lib/postgresql/$target_major/docker"
+cp -a /restore-source/. "/var/lib/postgresql/$target_major/docker/"
+exec /usr/local/bin/oscar-prepare-restore "/var/lib/postgresql/$target_major/docker"
+'@
+        $sourceTimelineOutput = Get-DockerShellInputOutput $preparePostgres @('run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '999:999', '--entrypoint', 'sh', '--volume', 'oscar_postgres_data:/var/lib/postgresql', '--volume', "$(Join-Path $restoreStage 'postgres'):/restore-source:ro", $pgImage, '-seu', $targetMajor)
         $sourceTimelineText = (($sourceTimelineOutput -join '').Trim())
         [UInt64]$sourceTimeline = 0
         if (-not [UInt64]::TryParse($sourceTimelineText, [ref]$sourceTimeline) -or $sourceTimeline -eq 0) {
@@ -3796,7 +4187,7 @@ OSCAR storage administration (Administrator PowerShell)
   oscar.bat archive purge -StoreKey KEY -IdScope INT -Plan UUID -Token TOKEN
   oscar.bat archive export -StoreKey KEY -IdScope INT -Generation UUID -Destination PATH
 
-Single-backup mode commits one authenticated CURRENT snapshot; backup-prune is retired.
+Single-backup mode commits one authenticated CURRENT snapshot.
 Restore and archive purge are destructive and require explicit confirmation.
 '@ | Write-Host
 }
@@ -3804,13 +4195,10 @@ Restore and archive purge are destructive and require explicit confirmation.
 try {
     if ($Command -ne 'help') {
         if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
-            Fail 'The PowerShell OSCAR storage launcher is supported only on Windows; use the Bash launcher on Ubuntu 24.04.'
+            Fail 'The PowerShell OSCAR storage launcher is supported only on Windows; use the Bash launcher on Ubuntu 24.04/26.04 LTS.'
         }
         Assert-Administrator; Assert-Configured
-        if ($Command -in @('backup', 'backup-verify', 'backup-prune', 'restore')) { Assert-BackupModeEnabled }
-        if ($Command -eq 'backup-prune') {
-            Fail 'backup-prune is retired in OSCAR_BACKUP_MODE=single; a successful backup atomically commits CURRENT and then removes only authenticated non-current snapshots.'
-        }
+        if ($Command -in @('backup', 'backup-verify', 'restore')) { Assert-BackupModeEnabled }
         Enter-StorageAdminLock
     }
     if ($Command -eq 'backup-verify') {
@@ -3832,9 +4220,8 @@ try {
     switch ($Command) {
         'backup' { New-Backup }
         'backup-verify' { Confirm-Backup $BackupId }
-        'backup-prune' { Remove-ExpiredBackups $Keep }
         'restore' { Restore-Backup $BackupId $Confirm }
-        'prepare-directories' { Initialize-StorageDirectories -AdoptExisting:$AdoptExistingStorageRoots }
+        'prepare-directories' { Initialize-StorageDirectories }
         'upgrade-state' { Invoke-UpgradePersistentState }
         'archive' {
             switch ($Action) {

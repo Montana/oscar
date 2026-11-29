@@ -6,9 +6,9 @@ on:
       - 'v*'
 
 env:
-  RELEASE_VERSION: '3.12.2'
-  RELEASE_CODENAME: ''
-  JAVA_VERSION: '21'
+  RELEASE_VERSION: '4.0.0'
+  RELEASE_CODENAME: 'Beignet'
+  JAVA_VERSION: '25'
   NODE_VERSION: '22'
   OSCAR_DIR: 'web/oscar-viewer'
   DIST_DIR: 'build/distributions'
@@ -24,17 +24,25 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Ensure tag is on main branch
+      - name: Extract tag version and release channel
+        id: tag
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          if [[ "$ver" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ensure stable release tag is on main branch
+        if: steps.tag.outputs.is_prerelease != 'true'
         run: |
           git fetch origin main
           if ! git merge-base --is-ancestor ${{ github.sha }} origin/main; then
-            echo "::error::Tag ${{ github.ref_name }} is not on the main branch. Tags must be created on main."
+            echo "::error::Stable tag ${{ github.ref_name }} is not on the main branch. Stable tags must be created on main."
             exit 1
           fi
-
-      - name: Extract tag version
-        id: tag
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Check build.gradle version matches tag
         run: |
@@ -101,7 +109,7 @@ jobs:
     services:
       postgis:
         # Keep the release gate on the exact base image shipped by the release.
-        image: postgis/postgis:16-3.5@sha256:19b6ffa248d2f864d29d6c338459f02d63c0d7ce341fa86b3bcba8484a130bff
+        image: postgis/postgis:19-3.7@sha256:fb3b0686833282d392a6af200c6c5234ed2d671ef372fa245106ec39b5c95945
         env:
           POSTGRES_DB: gis
           POSTGRES_USER: postgres
@@ -195,6 +203,9 @@ jobs:
 
       - name: Run destructive disposable restore drill
         run: ./tools/test-postgres-restore.sh
+
+      - name: Run PostgreSQL 16 -> 19 rollback-safe major-upgrade drill
+        run: ./tools/test-postgres-major-upgrade.sh
 
   platform-acceptance:
     name: Manual Platform Acceptance
@@ -450,6 +461,7 @@ jobs:
             postgis/archive-wal.sh \
             postgis/merge-wal-restore.sh \
             postgis/prepare-restore.sh \
+            postgis/upgrade-pg-cluster.sh \
             documentation/operator-manual/README.md \
             documentation/operator-manual/README_es.md \
             documentation/operator-manual/README_fr.md \
@@ -623,6 +635,7 @@ jobs:
               postgis/archive-wal.sh
               postgis/merge-wal-restore.sh
               postgis/prepare-restore.sh
+              postgis/upgrade-pg-cluster.sh
               postgis/init-app-role.sh
               postgis/init-extensions.sql
               ubuntu/create-autoinstall-usb.bat
@@ -722,7 +735,7 @@ jobs:
                 `oscar:${version}`,
                 `oscar-postgis:${version}`,
                 `oscar-rpm-proxy:${version}`,
-                "nginx/nginx-unprivileged:1.30.7-alpine",
+                "nginx/nginx-unprivileged:1.30.8-alpine",
               ].sort();
               if (JSON.stringify(actual) !== JSON.stringify(expected)) {
                 throw new Error(`expected image tags ${expected.join(", ")}; received ${actual.join(", ")}`);
@@ -829,13 +842,27 @@ jobs:
           } > "${DIST_DIR}/OSCAR-${RELEASE_VERSION}-SHA256SUMS.txt"
           cat "${DIST_DIR}/OSCAR-${RELEASE_VERSION}-SHA256SUMS.txt"
 
+      - name: Detect pre-release channel for GitHub Release publishing
+        id: release_channel
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          if [[ "$ver" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            echo "title_suffix= (Dev Pre-release)" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "make_latest=true" >> "$GITHUB_OUTPUT"
+            echo "title_suffix=" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
-          name: ${{ env.RELEASE_CODENAME != '' && format('Release {0} ({1})', github.ref_name, env.RELEASE_CODENAME) || format('Release {0}', github.ref_name) }}
-          prerelease: false
-          make_latest: true
+          name: ${{ env.RELEASE_CODENAME != '' && format('Release {0} ({1}){2}', github.ref_name, env.RELEASE_CODENAME, steps.release_channel.outputs.title_suffix) || format('Release {0}{1}', github.ref_name, steps.release_channel.outputs.title_suffix) }}
+          prerelease: ${{ steps.release_channel.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.release_channel.outputs.make_latest }}
           body_path: ${{ runner.temp }}/release-notes.md
           generate_release_notes: false
           files: |

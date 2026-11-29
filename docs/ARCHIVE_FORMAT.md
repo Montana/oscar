@@ -1,15 +1,19 @@
-# OSCAR 3.12.2 cold archive format
+# OSCAR 4.0.0 cold archive format
 
 OSCAR's cold observation tier is a portable set of ZSTD-compressed Apache Parquet files, JSON
 manifests, gzip-compressed datastream schema snapshots, and a PostgreSQL catalog. OSCAR uses the
 catalog for safe online queries and lifecycle decisions; exported generations can be inspected
-independently with DuckDB or another Parquet-capable tool. This is the primary cold tier for the
-configured 26 allowlisted operational and evidentiary output names (`gammaCounts`, `gammaThreshold`,
-`neutronCounts`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`,
-`status`, `emlContextual`, `emlScanContextual`, `emlAnalysis`, `dailyFile`, `connectionStatus`,
-`occupancyStatus`, `tamper`, `occupancy`, `adjudication`, `report`, `siteStatistics`,
-`nationalSummary`, `vehicleOcr`, `location`, `alarm`, `KromekDetectorRadiometricsV1Report`,
-`KromekSerialRadiometricStatusReport`), not a backup and not an export of every PostgreSQL table. A
+independently with DuckDB or another Parquet-capable tool. This is the primary cold tier (`PARQUET_PRIMARY`,
+the sole supported storage mode in `4.0.0`, with `StorageMode.HOT_RETENTION` `@Deprecated` and
+failing closed at startup) for the configured **25** persisted operational and evidentiary output
+names (`gammaCounts`, `gammaThreshold`, `neutronCounts`, `setupGamma`, `setupNeutron`, `speed`,
+`backgroundReport`, `foregroundReport`, `status`, `emlContextual`, `emlScanContextual`, `emlAnalysis`,
+`connectionStatus`, `occupancyStatus`, `tamper`, `occupancy`, `adjudication`, `report`,
+`siteStatistics`, `nationalSummary`, `vehicleOcr`, `location`, `alarm`,
+`KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport` — while `"dailyFile"`
+lives in `archive.liveOnlyOutputNames: ["dailyFile"]` and relies on `DailyFileJournalService` plus
+read-only compatibility for any historical pre-`4.0` `dailyFile` Parquet generations), not a backup
+and not an export of every PostgreSQL table. A
 recoverable system snapshot must also include the matching catalog, overlays/tombstones, application
 state, and other coordinated payloads.
 
@@ -40,7 +44,7 @@ archive-root/
           generation-<uuid>.parquet
           generation-<uuid>.schemas.json.gz
           generation-<uuid>.manifest.json
-        profile=RAW_GATED/            # HOT_RETENTION mode and read-only pre-3.12 legacy archives
+        profile=RAW_GATED/            # Read-only pre-4.0 legacy archives
           generation-<uuid>.parquet
           generation-<uuid>.schemas.json.gz
           generation-<uuid>.manifest.json
@@ -62,10 +66,10 @@ profiles:
   `nationalSummary`).
 - **`RAW_TELEMETRY`** (`archive_version = 2`, 11 columns, `ROW_GROUP_SIZE = 65536`, ZSTD level 6,
   `effectiveTelemetryExportUncompressedBytes = 128 MiB` at `256 MiB` DuckDB limit, `ocr_bloom = NULL`):
-  all remaining allowlisted high-rate streams (`gammaCounts`, `gammaThreshold`, `neutronCounts`,
-  `dailyFile`, `connectionStatus`, `occupancyStatus`, `emlScanContextual`, `emlContextual`,
-  `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`, `status`,
-  `location`, `KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport`).
+  all 16 remaining persisted high-rate streams (`gammaCounts`, `gammaThreshold`, `neutronCounts`,
+  `connectionStatus`, `occupancyStatus`, `emlScanContextual`, `emlContextual`, `setupGamma`,
+  `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`, `status`, `location`,
+  `KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport`).
   Written once (`1.0x` write amplification) and **never rewritten by compaction**.
 
 `ArchiveCompactionManager` compacts only the event tier:
@@ -151,7 +155,7 @@ Profile writer parameters (all ZSTD level 6 by default):
 | `RAW_TELEMETRY` | Parquet V2 (`archive_version = 2`) | 11 (base) | `65,536` | No | `128 MiB` uncompressed (`~8–10 MiB` ZSTD) |
 | `DAILY_EVENTS` | Parquet V2 (`archive_version = 2`) | 20 (projected) | `8,192` | Yes (`0.01` FPR) | `1,000,000` rows or `192 MiB` uncompressed (`2x` hard cap) |
 | `MONTHLY_EVENTS` | Parquet V2 (`archive_version = 2`) | 20 (projected) | `16,384` | Yes (`0.01` FPR) | `1,000,000` rows or `192 MiB` uncompressed (`2x` hard cap) |
-| `RAW_GATED` (legacy / `HOT_RETENTION`) | Parquet V1 (`archive_version = 1`) | 11 (base) | `122,880` | No | `32 MiB` uncompressed |
+| `RAW_GATED` (legacy pre-`4.0`) | Parquet V1 (`archive_version = 1`) | 11 (base) | `122,880` | No | `32 MiB` uncompressed |
 
 Sorting, disjoint multi-part window assignment, Hive-style date partitions, and Parquet V2 page
 indexes/Bloom filters allow DuckDB min/max and Bloom metadata to skip unrelated row groups and files.
@@ -273,7 +277,7 @@ EXPORTING job --> ACTIVE generation --> SEALED generation --> DELETING generatio
 
 - `ACTIVE`: files are queryable and a verified PostgreSQL overlap can still exist.
 - `SEALED`: parity passed and the corresponding Parquet-primary stage child has been
-  dropped (or, in `HOT_RETENTION`, its exact hot rows were deleted); files remain queryable.
+  dropped (or, for legacy pre-`4.0` archives, its exact hot rows were deleted); files remain queryable.
 - `DELETING`: a confirmed purge transaction made the entire generation non-queryable and persisted
   deletion intent before the first file removal. Re-running the same plan/token resumes it.
 - `PURGED`: an approved cold-deletion plan removed the objects; it is not queryable.
@@ -317,11 +321,14 @@ The same snapshot verifies exactly one `oscar_archive_id_block` per query-visibl
 `oscar_archive_schema` row. This detects relational-catalog damage even when all three immutable
 files and their checksums remain intact.
 
-All embedded DuckDB work is resource bounded. Production defaults limit each connection to 256 MiB
-of memory, two threads, and 4 GiB of spill in a private per-operation directory under
-`/var/lib/oscar/duckdb-tmp`. A fair process-wide gate admits at most two sessions and fails a waiter
-busy after 30 seconds, bounding the aggregate resource multiplier across exports, verification,
-deletion, and cold queries. OSCAR rejects archive/scratch root overlap and, on POSIX, rejects an
+All embedded DuckDB `1.5.6.0` work is resource bounded. Production defaults limit each connection to
+256 MiB of memory, two threads, and 4 GiB (`4,096 MiB`) of spill in a private per-operation directory
+under `/var/lib/oscar/duckdb-tmp`. A fair process-wide gate admits at most two sessions (pooling up
+to two reusable read-only sessions with a `90 s` idle TTL and immediate discard on cancel, error, or
+dirty temp state, while gating local Parquet staging strictly on `isPathOn9pMount(...)` so native
+Linux NVMe reads verified archive files in place without `3×–4×` staging write amplification) and
+fails a waiter busy after 30 seconds, bounding the aggregate resource multiplier across exports,
+verification, deletion, and cold queries. OSCAR rejects archive/scratch root overlap and, on POSIX, rejects an
 existing scratch parent unless it is mode `0700`; the Linux deployment container provides the same
 protection on Ubuntu and Windows hosts. A persistent `.oscar-duckdb.lock` lease (a real regular file,
 mode `0600`) is held for the owning process/classloader lifetime. It prevents a concurrent owner

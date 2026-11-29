@@ -42,7 +42,7 @@ trap cleanup EXIT HUP INT TERM
 printf '%s\n' "$password" >"$scratch/oscar-db-password.txt"
 chmod 0644 "$scratch/oscar-db-password.txt"
 
-docker build --quiet --platform linux/amd64 --build-arg OSCAR_VERSION=3.11.0 --tag "$image" \
+docker build --quiet --platform linux/amd64 --build-arg OSCAR_VERSION=4.0.0 --tag "$image" \
     "$repo_root/dist/release/postgis" >/dev/null
 for volume in "$data_volume" "$backup_volume" "$corrupt_backup_volume"; do
     docker volume create "$volume" >/dev/null
@@ -71,13 +71,20 @@ docker run --detach --name "$source_container" --read-only \
     --env POSTGRES_PASSWORD="$password" --env POSTGRES_USER=postgres --env POSTGRES_DB=gis \
     --env OSCAR_DB_PASSWORD_FILE=/run/secrets/oscar_db_password \
     --volume "$scratch/oscar-db-password.txt:/run/secrets/oscar_db_password:ro" \
-    --volume "$data_volume:/var/lib/postgresql/data" \
+    --volume "$data_volume:/var/lib/postgresql" \
     "$image" "${postgres_arguments[@]}" >/dev/null
+
+# Verify native versioned PGDATA mounts zero anonymous volumes.
+anon_count=$(docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{if ne .Name "'"$data_volume"'"}}{{println .Destination}}{{end}}{{end}}{{end}}' "$source_container" | grep -c . || true)
+[[ $anon_count == 0 ]] || {
+    printf 'PostgreSQL container unexpectedly created %s anonymous volume(s).\n' "$anon_count" >&2
+    exit 1
+}
 
 wait_ready() {
     local container=$1 attempt first_start second_start
     for attempt in {1..90}; do
-        if docker exec "$container" test -f /var/lib/postgresql/data/.oscar-data-checksum-init >/dev/null 2>&1 &&
+        if docker exec "$container" sh -eu -c 'test -f "${PGDATA:?PGDATA is required}/.oscar-data-checksum-init"' >/dev/null 2>&1 &&
            docker exec --env PGPASSWORD="$password" "$container" \
             pg_isready --username postgres --dbname gis >/dev/null 2>&1; then
             # Initialization briefly starts a bootstrap postmaster. Require one
@@ -177,12 +184,15 @@ psql_value "$source_container" 'INSERT INTO public.restore_probe VALUES (2); CHE
 docker rm -f "$source_container" >/dev/null
 
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-    --user 999:999 --entrypoint sh --volume "$data_volume:/data" \
-    --volume "$backup_volume:/backup:ro" "$image" -eu -c \
-    'find /data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; cp -a /backup/. /data/'
+    --user 999:999 --entrypoint sh --volume "$data_volume:/var/lib/postgresql" \
+    --volume "$backup_volume:/backup:ro" "$image" -eu -c '
+        find /var/lib/postgresql -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+        install -d -m 0700 /var/lib/postgresql/19 /var/lib/postgresql/19/docker
+        cp -a /backup/. /var/lib/postgresql/19/docker/
+    '
 prepared_timeline=$(docker run --rm --network none --read-only --cap-drop ALL \
     --security-opt no-new-privileges --user 999:999 --entrypoint /usr/local/bin/oscar-prepare-restore \
-    --volume "$data_volume:/data" "$image" /data | tr -d '[:space:]')
+    --volume "$data_volume:/var/lib/postgresql" "$image" /var/lib/postgresql/19/docker | tr -d '[:space:]')
 [[ $prepared_timeline == "$source_timeline" ]] || {
     printf 'Restore helper emitted timeline %s, expected %s.\n' "$prepared_timeline" "$source_timeline" >&2
     exit 1
@@ -191,7 +201,7 @@ prepared_timeline=$(docker run --rm --network none --read-only --cap-drop ALL \
 docker run --detach --name "$restored_container" --read-only --cap-drop ALL \
     --security-opt no-new-privileges --user 999:999 \
     --tmpfs /tmp:rw,noexec,nosuid,nodev --tmpfs /var/run/postgresql:rw,noexec,nosuid,nodev,uid=999,gid=999,mode=0770 \
-    --volume "$data_volume:/var/lib/postgresql/data" \
+    --volume "$data_volume:/var/lib/postgresql" \
     "$image" "${postgres_arguments[@]}" >/dev/null
 wait_ready "$restored_container"
 assert_archiving_disabled "$restored_container"
@@ -236,11 +246,12 @@ psql_value "$restored_container" 'ALTER SYSTEM RESET recovery_target_action;' >/
 psql_value "$restored_container" 'SELECT pg_reload_conf();' >/dev/null
 docker stop "$restored_container" >/dev/null
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-    --user 999:999 --entrypoint sh --volume "$data_volume:/data:ro" "$image" -eu -c '
-        test ! -e /data/recovery.signal
-        test ! -e /data/standby.signal
-        test ! -e /data/postgresql.auto.conf ||
-            ! grep -Eq "^[[:space:]]*(restore_command|recovery_target|recovery_target_timeline|recovery_target_action)[[:space:]]*=" /data/postgresql.auto.conf
+    --user 999:999 --entrypoint sh --volume "$data_volume:/var/lib/postgresql:ro" "$image" -eu -c '
+        pgdata=/var/lib/postgresql/19/docker
+        test ! -e "$pgdata/recovery.signal"
+        test ! -e "$pgdata/standby.signal"
+        test ! -e "$pgdata/postgresql.auto.conf" ||
+            ! grep -Eq "^[[:space:]]*(restore_command|recovery_target|recovery_target_timeline|recovery_target_action)[[:space:]]*=" "$pgdata/postgresql.auto.conf"
     '
 docker start "$restored_container" >/dev/null
 wait_ready "$restored_container"

@@ -2,7 +2,7 @@ apply from: gradle.oshCoreDir + '/common.gradle'
 description = ''
 
 allprojects {
-    version = "3.12.2"
+    version = "4.0.0"
 }
 
 subprojects {
@@ -257,6 +257,16 @@ distributions{
             into("osh-node-oscar/lib") {
                 from 'third-party-drivers'
                 from project.configurations.runtimeClasspath
+                // Packaged OSCAR releases run inside Linux containers on both
+                // Ubuntu LTS and Windows 11 WSL 2. Exclude foreign OS/arch
+                // JavaCPP/FFmpeg native jars (~112 MiB) while preserving
+                // linux-x86_64 and linux-arm64 container support.
+                exclude '*-android-*.jar'
+                exclude '*-ios-*.jar'
+                exclude '*-macosx-*.jar'
+                exclude '*-windows-*.jar'
+                exclude '*-linux-ppc64le.jar'
+                exclude '*-linux-riscv64.jar'
             }
             // POSTGIS / DOCKER / SCRIPTS
             into('.') {
@@ -305,6 +315,7 @@ distributions{
                 include 'postgis/archive-wal.sh'
                 include 'postgis/merge-wal-restore.sh'
                 include 'postgis/prepare-restore.sh'
+                include 'postgis/upgrade-pg-cluster.sh'
                 include 'postgis/init-app-role.sh'
                 include 'postgis/init-extensions.sql'
                 include 'ubuntu/README.md'
@@ -333,7 +344,9 @@ distributions{
                 filesMatching('**/*.sh') {
                     // Preserve desktop/terminal launchability in the release ZIP,
                     // even when the archive is assembled on Windows.
-                    mode = 0755
+                    permissions {
+                        unix('0755')
+                    }
                 }
             }
 

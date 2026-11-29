@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('init', 'check', 'host-check', 'prepare-host', 'verify', 'start', 'stop', 'restart', 'status', 'logs', 'support-bundle', 'reset-admin-password', 'upgrade', 'backup', 'backup-verify', 'backup-prune', 'restore', 'archive', 'help')]
+    [ValidateSet('init', 'check', 'host-check', 'prepare-host', 'verify', 'start', 'stop', 'restart', 'status', 'logs', 'support-bundle', 'reset-admin-password', 'upgrade', 'backup', 'backup-verify', 'restore', 'archive', 'help')]
     [string]$Command = 'help',
     [string]$StorageAction,
     [string]$HoldAction,
@@ -18,8 +18,6 @@ param(
     [switch]$SkipHostsEntry,
     [switch]$NonInteractive,
     [switch]$SkipStart,
-    [switch]$AdoptLegacyVolumes,
-    [switch]$AdoptLegacyStorageRoots,
     [ValidateSet('disabled', 'single')]
     [string]$BackupMode,
     [string]$BackupDir,
@@ -46,8 +44,6 @@ param(
     [string]$Reason,
     [string]$CreatedBy,
     [string]$ReleasedBy,
-    [ValidateRange(1, 10000)]
-    [int]$Keep = 0,
     [switch]$ConfigureLanHttpsFirewall,
     [switch]$AllowDhcpAddress,
     [ValidateRange(0, 1024)]
@@ -564,26 +560,13 @@ function Set-RequestedBackupConfiguration([string]$SourceMode, [switch]$Fresh) {
     Set-EnvValue 'OSCAR_BACKUP_MODE' $targetMode
 }
 
-function Initialize-LegacyBackupKeyBinding {
-    if ((Get-ValidatedBackupMode) -cne 'single') { return }
-    $envPath = Join-Path $ScriptRoot '.env'
-    if (-not (Test-Path -LiteralPath $envPath -PathType Leaf) -or
-        ((Get-Item -LiteralPath $envPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw 'Deployment .env must be a regular file.'
-    }
-    $lines = [IO.File]::ReadAllLines($envPath)
-    $sourceVersionMatches = @($lines | Where-Object { $_ -match '^OSCAR_VERSION=' })
-    if ($sourceVersionMatches.Count -ne 1) { return }
-    $sourceVersionText = $sourceVersionMatches[0].Substring('OSCAR_VERSION='.Length)
-    if ($sourceVersionText -notmatch '^\d+\.\d+\.\d+$') { return }
-    $sourceVersion = [Version]$sourceVersionText
-    if ($sourceVersion -ge [Version]'3.11.0') { return }
-
-    $matches = @($lines | Where-Object { $_ -match '^OSCAR_BACKUP_KEY_FILE=' })
-    if ($matches.Count -eq 0) {
-        Set-EnvValue 'OSCAR_BACKUP_KEY_FILE' './secrets/backup-key.txt'
-        Write-Host 'Added the canonical backup-key binding required for a pre-3.11.0 deployment upgrade.'
-    }
+function Assert-UpgradeSourceVersionSupported {
+    $sourceVersion = Get-ConfiguredEnvValue 'OSCAR_VERSION'
+    $targetVersion = Get-ReleaseVersion
+    if ($sourceVersion -ceq 'local' -and $targetVersion -ceq 'local') { return }
+    if ($sourceVersion -cmatch '^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-[0-9A-Za-z.-]+)?$' -and [int]$Matches[1] -ge 4) { return }
+    $found = if ($sourceVersion) { $sourceVersion } else { 'missing' }
+    throw "In-place upgrades to OSCAR $targetVersion require an existing OSCAR 4.0.0 or newer deployment (found $found). Pre-4.0 pilot installations must perform a fresh OSCAR 4.0.0 install ('oscar.bat init'); all future 4.x and 5.x upgrades are supported in place."
 }
 
 function Assert-CanonicalCredentialBindings {
@@ -610,12 +593,11 @@ function Assert-CanonicalCredentialBindings {
 function Initialize-StoragePaths {
     # Storage must outlive a versioned release directory. Persist absolute
     # sibling paths in .env so moving to a clean release cannot silently attach
-    # empty archive/backup directories. The retired legacy WAL root is left
-    # byte-for-byte untouched so upgrades never claim or write it.
+    # empty archive/backup directories.
     $stableRoot = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $ScriptRoot) 'oscar-storage'))
-    $entries = ,@('OSCAR_ARCHIVE_DIR', 'archive', @('./data/archive', '../oscar-storage/archive'))
+    $entries = ,@('OSCAR_ARCHIVE_DIR', 'archive', @('../oscar-storage/archive'))
     if ((Get-ValidatedBackupMode) -ceq 'single') {
-        $entries += ,@('OSCAR_BACKUP_DIR', 'backups', @('./backups', '../oscar-storage/backups'))
+        $entries += ,@('OSCAR_BACKUP_DIR', 'backups', @('../oscar-storage/backups'))
     }
     foreach ($entry in $entries) {
         $name = [string]$entry[0]
@@ -690,54 +672,10 @@ function Assert-InitReceipt {
     }
 }
 
-function Get-AdoptionReceiptValue([string]$Name) {
-    $receiptPath = Join-Path $ScriptRoot '.oscar-volume-adoption'
-    if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) { return $null }
-    $matches = @([IO.File]::ReadAllLines($receiptPath) | Where-Object { $_ -match "^$([Regex]::Escape($Name))=" })
-    if ($matches.Count -ne 1) { return $null }
-    return $matches[0].Substring($matches[0].IndexOf('=') + 1)
-}
-
-function Write-VolumeAdoptionReceipt([string]$DeploymentId) {
-    $receiptPath = Join-Path $ScriptRoot '.oscar-volume-adoption'
-    $temporaryPath = "$receiptPath.tmp.$([Guid]::NewGuid().ToString('N'))"
-    $stateCreated = Get-DockerVolumeCreatedAt 'oscar_oscar_state'
-    $postgresCreated = Get-DockerVolumeCreatedAt 'oscar_postgres_data'
-    if (-not $stateCreated -or -not $postgresCreated) { throw 'Docker did not provide stable creation identities for the legacy volumes.' }
-    $content = @(
-        'format=oscar-volume-adoption',
-        'version=1',
-        "deployment_id=$DeploymentId",
-        "oscar_state_created_at=$stateCreated",
-        "postgres_data_created_at=$postgresCreated",
-        "adopted_at=$([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
-    ) -join "`n"
-    [IO.File]::WriteAllText($temporaryPath, "$content`n", $Utf8NoBom)
-    Move-Item -LiteralPath $temporaryPath -Destination $receiptPath -Force
-}
-
-function Test-VolumeAdoptionReceipt([string]$DeploymentId) {
-    $receiptPath = Join-Path $ScriptRoot '.oscar-volume-adoption'
-    if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) { return $false }
-    $item = Get-Item -LiteralPath $receiptPath -Force
-    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
-    $lines = @([IO.File]::ReadAllLines($receiptPath))
-    if ($lines.Count -ne 6 -or @($lines | Where-Object { $_ -ceq 'format=oscar-volume-adoption' }).Count -ne 1 -or
-        @($lines | Where-Object { $_ -ceq 'version=1' }).Count -ne 1 -or
-        @($lines | Where-Object { $_ -match '^adopted_at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' }).Count -ne 1) { return $false }
-    if ((Get-AdoptionReceiptValue 'deployment_id') -cne $DeploymentId) { return $false }
-    $stateCreated = Get-DockerVolumeCreatedAt 'oscar_oscar_state'
-    $postgresCreated = Get-DockerVolumeCreatedAt 'oscar_postgres_data'
-    return $stateCreated -and $postgresCreated -and
-        (Get-AdoptionReceiptValue 'oscar_state_created_at') -ceq $stateCreated -and
-        (Get-AdoptionReceiptValue 'postgres_data_created_at') -ceq $postgresCreated
-}
-
-function Assert-DeploymentVolumeOwnership([bool]$AllowAdoption) {
+function Assert-DeploymentVolumeOwnership {
     $deploymentId = Get-ConfiguredEnvValue 'OSCAR_DEPLOYMENT_ID'
     if (-not (Test-ValidDeploymentId $deploymentId)) {
-        if (-not $AllowAdoption) { throw 'OSCAR_DEPLOYMENT_ID is missing or invalid. Legacy volumes require the explicit -AdoptLegacyVolumes upgrade acknowledgment.' }
-        $deploymentId = Initialize-DeploymentIdentity
+        throw 'OSCAR_DEPLOYMENT_ID is missing or invalid in .env.'
     }
     foreach ($volume in @('oscar_oscar_state', 'oscar_postgres_data')) {
         if (-not (Invoke-ExternalProbe { docker volume inspect $volume })) { throw "Required Docker volume is missing: $volume." }
@@ -745,15 +683,7 @@ function Assert-DeploymentVolumeOwnership([bool]$AllowAdoption) {
     $stateLabel = Get-VolumeDeploymentLabel 'oscar_oscar_state'
     $postgresLabel = Get-VolumeDeploymentLabel 'oscar_postgres_data'
     if ($stateLabel -ceq $deploymentId -and $postgresLabel -ceq $deploymentId) { return }
-    if ($stateLabel -cne $postgresLabel -or ($stateLabel -and $stateLabel -cne 'uninitialized')) {
-        throw 'OSCAR named volumes have mixed or foreign deployment identities. Refusing to attach or mutate them.'
-    }
-    if (Test-VolumeAdoptionReceipt $deploymentId) { return }
-    if (-not $AllowAdoption) {
-        throw 'The existing volumes are unlabelled legacy state. Re-run upgrade once with -AdoptLegacyVolumes after verifying that both volumes belong to this deployment; preserve .oscar-volume-adoption with future clean-directory upgrades.'
-    }
-    Write-VolumeAdoptionReceipt $deploymentId
-    Write-Host "Adopted legacy OSCAR volumes for deployment $deploymentId; audit receipt: $(Join-Path $ScriptRoot '.oscar-volume-adoption')" -ForegroundColor Yellow
+    throw 'OSCAR named volumes do not match this deployment identity (missing, mixed, or foreign com.botts.oscar.deployment-id labels). Refusing to attach or mutate them.'
 }
 
 function Invoke-FreshInitPreflight {
@@ -794,6 +724,14 @@ function Initialize-FreshDeploymentVolumes {
     if ((Get-InitReceiptValue 'deployment_id') -cne $deploymentId) { throw 'The OSCAR initialization receipt does not match .env.' }
     $receiptState = Get-InitReceiptValue 'state'
     if ($receiptState -notin @('INITIALIZING', 'COMPLETE')) { throw 'The OSCAR initialization receipt state is invalid.' }
+    if ($receiptState -ceq 'INITIALIZING' -and (Get-Command Stop-ScheduledTask -ErrorAction SilentlyContinue)) {
+        # Stop any lingering host bridge tasks from a prior installation before
+        # creating fresh oscar_oscar_state so background pollers cannot touch the
+        # brand-new volume before Docker's first-mount UID 10001 copy-up.
+        foreach ($taskName in @('OSCAR-SandboxAgent', 'OSCAR-UpdateAgent', 'OSCAR-ContinualBackup', 'OSCAR-UsbBackupAgent')) {
+            try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
+        }
+    }
     foreach ($volume in @('oscar_oscar_state', 'oscar_postgres_data')) {
         if (-not (Invoke-ExternalProbe { docker volume inspect $volume })) {
             if ($receiptState -cne 'INITIALIZING') { throw "Initialized OSCAR volume is missing: $volume. Refusing to replace it silently." }
@@ -1090,15 +1028,12 @@ function Invoke-StorageCommand([string]$StorageCommand, [string]$StorageSubcomma
         $parameters.Action = $(if ($StorageSubcommand) { $StorageSubcommand } else { 'status' })
         if ($HoldAction) { $parameters.HoldAction = $HoldAction }
     }
-    if ($StorageCommand -eq 'prepare-directories' -and $Command -eq 'upgrade' -and $AdoptLegacyStorageRoots) {
-        $parameters.AdoptExistingStorageRoots = $true
-    }
     foreach ($pair in @(
         @('BackupId', $BackupId), @('Confirm', $Confirm), @('Before', $Before), @('RequestedBy', $RequestedBy),
         @('Plan', $Plan), @('Token', $Token), @('Generation', $Generation), @('Destination', $Destination),
         @('Observation', $Observation), @('StoreKey', $StoreKey), @('IdScope', $IdScope),
         @('HoldId', $HoldId), @('Reason', $Reason), @('CreatedBy', $CreatedBy),
-        @('ReleasedBy', $ReleasedBy), @('Keep', $(if ($Keep -gt 0) { "$Keep" } else { $null })))) {
+        @('ReleasedBy', $ReleasedBy))) {
         if ($pair[1]) { $parameters[$pair[0]] = $pair[1] }
     }
 
@@ -1123,7 +1058,7 @@ $rootNames = @($payload.PSObject.Properties.Name | Sort-Object)
 if (($rootNames -join '|') -cne 'Parameters|ScriptPath' -or [string]::IsNullOrWhiteSpace([string]$payload.ScriptPath) -or $null -eq $payload.Parameters) {
     throw 'Storage relay payload has an invalid root schema.'
 }
-$allowed = @('Action','AdoptExistingStorageRoots','BackupId','Before','Command','Confirm','CreatedBy','Destination','Generation','HoldAction','HoldId','IdScope','Keep','Observation','Plan','Reason','ReleasedBy','RequestedBy','StoreKey','Token')
+$allowed = @('Action','BackupId','Before','Command','Confirm','CreatedBy','Destination','Generation','HoldAction','HoldId','IdScope','Observation','Plan','Reason','ReleasedBy','RequestedBy','StoreKey','Token')
 $parameters = @{}
 foreach ($property in @($payload.Parameters.PSObject.Properties)) {
     if ([string]$property.Name -cnotin $allowed) { throw "Storage relay payload has an unsupported parameter: $($property.Name)" }
@@ -1137,7 +1072,7 @@ if (-not $parameters.ContainsKey('Command')) { throw 'Storage relay payload is m
     $previousRelay = [Environment]::GetEnvironmentVariable($relayName, 'Process')
     try {
         [Environment]::SetEnvironmentVariable($relayName, $payloadBase64, 'Process')
-        Invoke-External 'powershell.exe' @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encodedCommand)
+        Invoke-External 'powershell.exe' @('-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encodedCommand)
     } finally {
         [Environment]::SetEnvironmentVariable($relayName, $previousRelay, 'Process')
     }
@@ -1415,7 +1350,7 @@ function Complete-PendingFreshInit {
     $expectedVersion = Get-ReleaseVersion
     if ((Invoke-BootstrapSql 'SHOW data_checksums;') -cne 'on') { throw "Fresh OSCAR $expectedVersion initialization requires PostgreSQL data checksums." }
     $markerCheck = @'
-marker=/var/lib/postgresql/data/.oscar-data-checksum-init
+marker="${PGDATA:?PGDATA is required}/.oscar-data-checksum-init"
 test -f "$marker" && test ! -L "$marker"
 test "$(wc -l <"$marker" | tr -d "[:space:]")" = 4
 test "$(grep -Fxc format=oscar-storage-profile "$marker")" = 1
@@ -2138,8 +2073,7 @@ OSCAR deployment administration
   .\oscar.bat prepare-host [-ConfigureLanHttpsFirewall] [-AllowDhcpAddress]
       [-WslMemoryGb INT] [-WslProcessors INT] [-ForceWslConfig] [-SkipWslConfig]
       [-Strict] [-Json]
-  .\oscar.bat upgrade [-AdoptLegacyVolumes] [-AdoptLegacyStorageRoots]
-      [-BackupMode disabled|single] [-BackupDir ABSOLUTE_PATH]
+  .\oscar.bat upgrade [-BackupMode disabled|single] [-BackupDir ABSOLUTE_PATH]
   .\oscar.bat logs [-Service all|oscar|postgres|gateway] [-Tail 200] [-Follow]
   .\oscar.bat support-bundle [-Tail 2500] [-Destination PATH]
   .\oscar.bat reset-admin-password [-User admin] [-MustChange] [-PasswordStdin]
@@ -2293,7 +2227,7 @@ try {
         }
         'start' {
             Assert-Administrator; Assert-Docker; Assert-Configured
-            Assert-DeploymentVolumeOwnership $false
+            Assert-DeploymentVolumeOwnership
             Assert-DeploymentImagesAvailable
             Invoke-Compose @('up', '--detach', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '240')
             Enable-StorageDatabaseFeatures
@@ -2313,7 +2247,7 @@ try {
         }
         'restart' {
             Assert-Administrator; Assert-Docker; Assert-Configured; Assert-DeploymentImagesAvailable
-            Assert-DeploymentVolumeOwnership $false
+            Assert-DeploymentVolumeOwnership
             Stop-DeploymentOrdered
             Invoke-Compose @('up', '--detach', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '240')
             Enable-StorageDatabaseFeatures
@@ -2356,7 +2290,7 @@ try {
             Assert-DeploymentPathsSafe
             Assert-Docker
             Assert-BaseConfigured
-            Assert-DeploymentVolumeOwnership $false
+            Assert-DeploymentVolumeOwnership
             $targetUser = if ($User) { $User.Trim() } else { 'admin' }
             if ($targetUser -cnotmatch '^[A-Za-z0-9._@-]{2,64}$') {
                 throw "Invalid -User value: $targetUser"
@@ -2475,12 +2409,12 @@ try {
             Assert-OfflineBundleIntegrity
             Assert-Docker; Assert-BaseConfigured
             Assert-UpgradeableEnvironmentBindings
+            Assert-UpgradeSourceVersionSupported
             Write-Heading 'Upgrade preflight'
             $sourceBackupMode = Initialize-UpgradeBackupMode
             Set-RequestedBackupConfiguration $sourceBackupMode
-            Initialize-LegacyBackupKeyBinding
             Assert-CanonicalCredentialBindings
-            Assert-DeploymentVolumeOwnership ([bool]$AdoptLegacyVolumes)
+            Assert-DeploymentVolumeOwnership
             Initialize-StoragePaths
             Assert-UniqueLiteralEnvironmentKeys
             $releaseVersion = Get-ReleaseVersion
@@ -2495,8 +2429,8 @@ try {
             Prepare-DeploymentImages
             Invoke-StorageCommand 'prepare-directories' $null
             # The storage workflow keeps its deployment-scoped lock across the
-            # ordered stop, config-aware journal migration, and force-recreated
-            # restart. Persistent named volumes are retained throughout.
+            # ordered stop, PostgreSQL major-version upgrade (when needed), and
+            # force-recreated restart. Persistent named volumes are retained throughout.
             Invoke-StorageCommand 'upgrade-state' $null
             Enable-StorageDatabaseFeatures
             Complete-PendingFreshInit
@@ -2515,7 +2449,6 @@ try {
             Write-Host 'Upgrade deployment completed. Persistent OSCAR and PostgreSQL volumes were retained.' -ForegroundColor Green
         }
         'backup' { Invoke-StorageCommand 'backup' $null }
-        'backup-prune' { Invoke-StorageCommand 'backup-prune' $null }
         'backup-verify' {
             if (-not $BackupId -and $StorageAction) { $BackupId = $StorageAction }
             Invoke-StorageCommand 'backup-verify' $null

@@ -52,3 +52,5 @@ dist/release/installers/**/*.deb
 EML-VM250*
 eml-vm250*
 eml-plugin/
+.storage-script-test.*/
+

@@ -69,7 +69,7 @@ resolve_control_dir() {
     if command -v docker >/dev/null 2>&1 && docker volume inspect "$state_volume" >/dev/null 2>&1; then
         local mp
         mp=$(docker volume inspect --format '{{.Mountpoint}}' "$state_volume" 2>/dev/null || true)
-        if [[ -n $mp && -d $mp ]]; then
+        if [[ -n $mp && -d $mp && -f "$mp/config.json" ]]; then
             printf '%s/.moduledata/usb-backup-control' "$mp"
             return 0
         fi
@@ -1163,18 +1163,36 @@ EOF
     rm -rf -- "$restore_scratch"
 
     heading 'Step 4/5 — Restoring PostgreSQL cluster & promoting onto clean timeline'
-    local restore_pg_tar_rel
+    local restore_pg_tar_rel pg_major
     restore_pg_tar_rel=$(resolve_snapshot_pg_tar_rel "$from_path/OSCAR-Backup" "$snap_id")
+    pg_major=$(docker image inspect "oscar-postgis:$ver" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null |
+        awk -F= '$1 == "PG_MAJOR" { print $2; exit }' | tr -d '\r[:space:]')
+    [[ $pg_major =~ ^[1-9][0-9]*$ ]] || fail "Could not determine PG_MAJOR from oscar-postgis:$ver"
     docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine --network none --read-only --security-opt no-new-privileges \
         --user 0:0 --entrypoint sh \
         --volume "$from_path:/backup:ro" \
-        --volume "${postgres_volume}:/data" \
-        "oscar:$ver" -eu -c "find /data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar -C /data --no-same-owner -xf '/backup/OSCAR-Backup/$restore_pg_tar_rel' && chown -R 999:999 /data && chmod 0700 /data"
+        --volume "${postgres_volume}:/var/lib/postgresql" \
+        "oscar:$ver" -eu -c '
+            pg_major=$1
+            tar_rel=$2
+            pgdata="/var/lib/postgresql/$pg_major/docker"
+            find /var/lib/postgresql -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+            install -d -m 0700 "/var/lib/postgresql/$pg_major" "$pgdata"
+            tar -C "$pgdata" --no-same-owner -xf "/backup/OSCAR-Backup/$tar_rel"
+            [ -f "$pgdata/PG_VERSION" ] || { echo "Restored PostgreSQL backup is missing PG_VERSION." >&2; exit 1; }
+            backup_major=$(tr -d "[:space:]" <"$pgdata/PG_VERSION")
+            [ "$backup_major" = "$pg_major" ] || {
+                printf "USB backup PostgreSQL major (%s) does not match release PostgreSQL major (%s).\n" "$backup_major" "$pg_major" >&2
+                exit 1
+            }
+            chown -R 999:999 /var/lib/postgresql
+            chmod 0700 /var/lib/postgresql "/var/lib/postgresql/$pg_major" "$pgdata"
+        ' restore-usb-pg "$pg_major" "$restore_pg_tar_rel"
     local src_tl
     src_tl=$(docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
         --user 999:999 --entrypoint /usr/local/bin/oscar-prepare-restore \
-        --volume "${postgres_volume}:/data" \
-        "oscar-postgis:$ver" /data | tr -d '[:space:]')
+        --volume "${postgres_volume}:/var/lib/postgresql" \
+        "oscar-postgis:$ver" "/var/lib/postgresql/$pg_major/docker" | tr -d '[:space:]')
     [[ $src_tl =~ ^[1-9][0-9]*$ ]] || fail "Invalid source PostgreSQL timeline: $src_tl"
 
     compose up --detach --no-deps --no-build --pull never --wait --wait-timeout 300 postgres
