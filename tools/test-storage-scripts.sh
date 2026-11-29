@@ -3123,19 +3123,8 @@ if command -v pwsh >/dev/null 2>&1; then
         . $env:STORAGE_SCRIPT_PATH -Command help *> $null
         & {
             $actions = New-Object Collections.Generic.List[string]
-            function Get-OscarImage { return "oscar:test" }
-            function Get-DockerShellInputOutput([string]$InputText, [string[]]$Arguments) {
-                if ($InputText -notmatch "umask 077" -or (($Arguments -join " ") -notmatch "--entrypoint sh")) {
-                    throw "PowerShell legacy cleanup did not use the restricted shell contract"
-                }
-                [void]$actions.Add("legacy-cleanup"); return @()
-            }
-            function Get-ComposeShellInputOutput([string]$InputText, [string[]]$Arguments) {
-                $joined = $Arguments -join " "
-                if ($InputText -notmatch "umask 077" -or $InputText -notmatch "--config /var/lib/oscar/config.json" -or $joined -notmatch "--entrypoint sh oscar -seu") {
-                    throw "PowerShell migration did not use the config-aware restricted shell contract"
-                }
-                [void]$actions.Add("migrate"); return @()
+            function Invoke-PostgresMajorUpgradeIfNeeded {
+                [void]$actions.Add("pg-upgrade-check"); return $null
             }
             function Invoke-Compose([string[]]$Arguments) {
                 $joined = $Arguments -join " "
@@ -3148,18 +3137,14 @@ if command -v pwsh >/dev/null 2>&1; then
                 }
             }
             Invoke-UpgradePersistentState *> $null
-            if (($actions -join ",") -cne "stop-gateway,stop-oscar,legacy-cleanup,migrate,config,start") {
+            if (($actions -join ",") -cne "stop-gateway,stop-oscar,pg-upgrade-check,config,start") {
                 throw "PowerShell locked upgrade transition ordering is incorrect: $($actions -join ",")"
             }
         }
         & {
             $actions = New-Object Collections.Generic.List[string]
-            function Get-OscarImage { return "oscar:test" }
-            function Get-DockerShellInputOutput([string]$InputText, [string[]]$Arguments) {
-                [void]$actions.Add("legacy-cleanup"); return @()
-            }
-            function Get-ComposeShellInputOutput([string]$InputText, [string[]]$Arguments) {
-                [void]$actions.Add("migration-failed"); throw "injected migration failure"
+            function Invoke-PostgresMajorUpgradeIfNeeded {
+                [void]$actions.Add("pg-upgrade-failed"); throw "injected pg upgrade failure"
             }
             function Invoke-Compose([string[]]$Arguments) {
                 $joined = $Arguments -join " "
@@ -3170,12 +3155,12 @@ if command -v pwsh >/dev/null 2>&1; then
             }
             try {
                 Invoke-UpgradePersistentState *> $null
-                throw "PowerShell locked upgrade transition ignored migration failure"
+                throw "PowerShell locked upgrade transition ignored pg upgrade failure"
             } catch {
-                if ($_.Exception.Message -eq "PowerShell locked upgrade transition ignored migration failure") { throw }
+                if ($_.Exception.Message -eq "PowerShell locked upgrade transition ignored pg upgrade failure") { throw }
             }
             if ($actions -contains "UNSAFE-START") {
-                throw "PowerShell locked upgrade transition restarted after migration failure"
+                throw "PowerShell locked upgrade transition restarted after pg upgrade failure"
             }
         }
     '
