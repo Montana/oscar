@@ -821,6 +821,19 @@ assert_deployment_images_available() {
     ((${#missing[@]} == 0)) || fail "Required container images are unavailable: ${missing[*]}. Run 'oscar init' or 'oscar upgrade'."
 }
 
+refresh_build_context_mtimes() {
+    # Gradle 9 reproducible release ZIPs stamp every entry with 1980-02-01 00:00:00.
+    # Docker BuildKit's incremental local context transfer (fsutil) skips sending
+    # files whose (path, size, mtime, mode) match a previously cached build context,
+    # even when --no-cache is passed. Refreshing regular-file mtimes before building
+    # guarantees BuildKit transfers this release's exact bytes for same-size HTML/JS/JARs.
+    local ctx_dir
+    for ctx_dir in "$script_dir/osh-node-oscar" "$script_dir/docker" "$script_dir/postgis"; do
+        [[ -d $ctx_dir && ! -L $ctx_dir ]] || continue
+        find "$ctx_dir" -type f -exec touch -m -- {} +
+    done
+}
+
 prepare_deployment_images() {
     local missing=() image
     if [[ -f $script_dir/offline-images.tar ]]; then
@@ -836,6 +849,7 @@ prepare_deployment_images() {
         # bytes came from this extracted release (and can otherwise leave an
         # older PostGIS restore helper paired with a newer OSCAR image).
         heading 'Building deployment images'
+        refresh_build_context_mtimes
         compose build oscar postgres
 
         # Recheck the complete inventory after building the two local images.

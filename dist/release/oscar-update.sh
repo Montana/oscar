@@ -938,7 +938,7 @@ PY
     local listing_meta
     listing_meta=$(unzip -Z "$zip_path" 2>>"$log_file") || return 1
     if printf '%s\n' "$listing_meta" | awk 'NR > 2 && NF >= 9 { mode=$1; name=$9; if (substr(mode,1,1) == "l" || name ~ /^\// || name ~ /^[A-Za-z]:/ || name ~ /(^|\/)\.\.(\/|$)/ || name ~ /\\/) { print "UNSAFE:" mode " " name; exit 1 } }' >>"$log_file"; then
-        unzip -q "$zip_path" -d "$extract_stage" >>"$log_file" 2>&1
+        unzip -q -DD "$zip_path" -d "$extract_stage" >>"$log_file" 2>&1
     else
         return 1
     fi

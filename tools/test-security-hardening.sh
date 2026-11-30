@@ -599,4 +599,46 @@ JAVA
     fi
 fi
 
+# ------------------------------------------------------------------------------
+# 8. BuildKit local-context stale-mtime defense (Gradle 9 1980-02-01 ZIP timestamps)
+# ------------------------------------------------------------------------------
+echo "--- [BuildKit] Release ZIP timestamps & pre-build mtime refresh ---"
+bk_dir="$work_dir/buildkit-mtime"
+mkdir -p "$bk_dir/osh-node-oscar/web" "$bk_dir/docker/oscar" "$bk_dir/postgis"
+printf '<html>old</html>\n' >"$bk_dir/osh-node-oscar/web/index.html"
+printf 'FROM scratch\n' >"$bk_dir/docker/oscar/Dockerfile"
+printf 'SELECT 1;\n' >"$bk_dir/postgis/init.sql"
+printf 'outside\n' >"$bk_dir/outside.txt"
+ln -s "$bk_dir/outside.txt" "$bk_dir/osh-node-oscar/web/link.txt"
+touch -d '1980-02-01 00:00:00 UTC' \
+    "$bk_dir/osh-node-oscar/web/index.html" \
+    "$bk_dir/docker/oscar/Dockerfile" \
+    "$bk_dir/postgis/init.sql" \
+    "$bk_dir/outside.txt"
+bash -c '
+    set -euo pipefail
+    script_dir=$2
+    eval "$(sed -n "/^refresh_build_context_mtimes()/,/^}/p" "$1")"
+    refresh_build_context_mtimes
+' _ "$repo_root/dist/release/oscar-setup.sh" "$bk_dir"
+python3 - "$bk_dir" "$repo_root" <<'PY'
+import os, pathlib, sys
+
+bk = pathlib.Path(sys.argv[1])
+repo = pathlib.Path(sys.argv[2])
+for rel in ("osh-node-oscar/web/index.html", "docker/oscar/Dockerfile", "postgis/init.sql"):
+    st = os.stat(bk / rel)
+    assert st.st_mtime > 1_700_000_000, f"Expected refreshed mtime on {rel}, got {st.st_mtime}"
+outside_st = os.stat(bk / "outside.txt")
+assert outside_st.st_mtime < 400_000_000, f"refresh_build_context_mtimes followed symlink! mtime={outside_st.st_mtime}"
+
+gradle_txt = (repo / "build.gradle").read_text(encoding="utf-8")
+assert "preserveFileTimestamps = true" in gradle_txt, "build.gradle missing preserveFileTimestamps = true"
+ps1_txt = (repo / "dist/release/oscar-setup.ps1").read_text(encoding="utf-8")
+assert "function Update-BuildContextTimestamps" in ps1_txt and "Update-BuildContextTimestamps" in ps1_txt.split("function Build-ConnectedDeploymentImages", 1)[1], "oscar-setup.ps1 missing Update-BuildContextTimestamps"
+upd_sh = (repo / "dist/release/oscar-update.sh").read_text(encoding="utf-8")
+assert "unzip -q -DD" in upd_sh, "oscar-update.sh missing unzip -DD flag"
+PY
+pass "BuildKit stale-mtime defenses verified across build.gradle, oscar-setup.sh/.ps1, and oscar-update.sh"
+
 echo "PASS: All OSCAR 4.0 security hardening regression checks succeeded."
