@@ -685,7 +685,7 @@ function Expand-ValidatedReleaseZip {
                     throw "Rejected Zip-Slip path traversal entry in release zip: $rawName"
                 }
             }
-            $unixMode = ([uint32]$entry.ExternalAttributes) -shr 16
+            $unixMode = (([int]$entry.ExternalAttributes) -shr 16) -band 0xFFFF
             $unixType = $unixMode -band 0xF000
             if ($unixType -ne 0 -and $unixType -ne 0x8000 -and $unixType -ne 0x4000) {
                 throw "Rejected symbolic link or special file entry in release zip: $rawName"
