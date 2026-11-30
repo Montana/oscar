@@ -1,0 +1,644 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/oscar-sec-hardening-test.XXXXXX")
+cleanup() { rm -rf -- "$work_dir"; }
+trap cleanup EXIT
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+pass() {
+    printf '  [OK] %s\n' "$*"
+}
+
+echo "=== OSCAR 4.0 Security Hardening Regression Suite ==="
+
+# ------------------------------------------------------------------------------
+# 1. C-4: Mandatory 64-hex expectedSha256 + Ed25519 signature verification
+# ------------------------------------------------------------------------------
+echo "--- [C-4] Staged update SHA-256 & Ed25519 signature verification ---"
+c4_dir="$work_dir/c4"
+c4_deploy="$c4_dir/deploy/oscar-4.0.0"
+c4_bridge="$c4_dir/bridge"
+c4_lock="$c4_dir/lock"
+mkdir -p "$c4_deploy/secrets" "$c4_bridge/staged" "$c4_lock"
+cp "$repo_root/dist/release/oscar-update.sh" "$c4_deploy/oscar-update.sh"
+chmod +x "$c4_deploy/oscar-update.sh"
+printf 'OSCAR_VERSION=4.0.0\n' >"$c4_deploy/.env"
+printf 'OSCAR_VERSION=4.0.0\n' >"$c4_deploy/.env.example"
+
+# Build a minimal valid release ZIP fixture
+c4_zip_src="$c4_dir/zip-src/oscar-4.0.1"
+mkdir -p "$c4_zip_src"
+printf 'OSCAR_VERSION=4.0.1\n' >"$c4_zip_src/.env.example"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$c4_zip_src/oscar-setup.sh"
+printf 'name: oscar\n' >"$c4_zip_src/compose.yaml"
+(cd "$c4_dir/zip-src" && zip -qr "$c4_dir/oscar-4.0.1.zip" oscar-4.0.1)
+c4_zip="$c4_dir/oscar-4.0.1.zip"
+c4_sha=$(sha256sum "$c4_zip" | awk '{print $1}')
+
+# 1a. Blank expectedSha256 on staged update request MUST be rejected
+cp "$c4_zip" "$c4_bridge/staged/oscar-4.0.1.zip"
+printf '{"action":"upgrade-staged","bundleFileName":"oscar-4.0.1.zip","expectedSha256":""}\n' >"$c4_bridge/request.json"
+OSCAR_UPDATE_ALLOW_NONROOT=1 OSCAR_UPDATE_CONTROL_DIR="$c4_bridge" OSCAR_UPDATE_LOCK_DIR="$c4_lock" \
+    bash "$c4_deploy/oscar-update.sh" poll-bridge >/dev/null 2>&1 || true
+grep -Fq '"state": "FAILED"' "$c4_bridge/status.json" || fail "Blank expectedSha256 did not fail"
+grep -Fq 'valid 64-character SHA-256' "$c4_bridge/status.json" || fail "Missing SHA-256 error detail in status.json"
+pass "Blank expectedSha256 rejected on upgrade-staged"
+
+# 1b. Malformed expectedSha256 MUST be rejected
+printf '{"action":"upgrade-staged","bundleFileName":"oscar-4.0.1.zip","expectedSha256":"not-a-sha256"}\n' >"$c4_bridge/request.json"
+OSCAR_UPDATE_ALLOW_NONROOT=1 OSCAR_UPDATE_CONTROL_DIR="$c4_bridge" OSCAR_UPDATE_LOCK_DIR="$c4_lock" \
+    bash "$c4_deploy/oscar-update.sh" poll-bridge >/dev/null 2>&1 || true
+grep -Fq '"state": "FAILED"' "$c4_bridge/status.json" || fail "Malformed expectedSha256 did not fail"
+pass "Malformed expectedSha256 rejected on upgrade-staged"
+
+# 1c. Ed25519 signature verification (missing, tampered, valid raw, valid base64, fail-closed env)
+openssl genpkey -algorithm ED25519 -out "$c4_dir/release-priv.pem" >/dev/null 2>&1
+openssl pkey -in "$c4_dir/release-priv.pem" -pubout -out "$c4_deploy/secrets/release-signing-pubkey.pem" >/dev/null 2>&1
+openssl pkeyutl -sign -inkey "$c4_dir/release-priv.pem" -rawin -in "$c4_zip" -out "$c4_zip.sig.raw"
+base64 -w 0 "$c4_zip.sig.raw" >"$c4_zip.sig.b64"
+
+run_verify_sig() {
+    local zip_arg=$1 req_env=${2:-false} pub_env=${3:-}
+    bash -c '
+        set -euo pipefail
+        script_dir=$1; zip_file=$2; require_flag=$3; pub_override=$4
+        export OSCAR_REQUIRE_SIGNED_UPDATES="$require_flag"
+        export OSCAR_UPDATE_ALLOW_NONROOT=1
+        if [[ -n $pub_override ]]; then
+            export OSCAR_RELEASE_SIGNING_PUBKEY="$pub_override"
+        else
+            unset OSCAR_RELEASE_SIGNING_PUBKEY || true
+        fi
+        wt=$(mktemp -d)
+        trap "rm -rf -- \"$wt\"" EXIT
+        fail() { printf "ERR: %s\n" "$*" >&2; exit 1; }
+        eval "$(sed -n "/^env_value()/,/^}/p" "$script_dir/oscar-update.sh")"
+        eval "$(sed -n "/^is_signed_updates_required()/,/^}/p" "$script_dir/oscar-update.sh")"
+        eval "$(sed -n "/^resolve_signing_pubkey()/,/^}/p" "$script_dir/oscar-update.sh")"
+        eval "$(sed -n "/^verify_release_signature()/,/^}/p" "$script_dir/oscar-update.sh")"
+        verify_release_signature "$zip_file" "$wt" "" "$wt/sig.log"
+    ' _ "$c4_deploy" "$zip_arg" "$req_env" "$pub_env"
+}
+
+# Missing .sig with pubkey present MUST fail
+rm -f "$c4_zip.sig" "$c4_zip.minisig"
+if run_verify_sig "$c4_zip" false "" >/dev/null 2>&1; then
+    fail "Unsigned ZIP was accepted when release-signing-pubkey.pem is provisioned"
+fi
+pass "Unsigned ZIP rejected when release-signing-pubkey.pem is provisioned"
+
+# Tampered .sig MUST fail
+printf 'tampered-signature-bytes' >"$c4_zip.sig"
+if run_verify_sig "$c4_zip" false "" >/dev/null 2>&1; then
+    fail "Tampered Ed25519 signature was accepted"
+fi
+pass "Tampered Ed25519 signature rejected"
+
+# Valid raw 64-byte Ed25519 .sig MUST pass
+cp "$c4_zip.sig.raw" "$c4_zip.sig"
+run_verify_sig "$c4_zip" false "" || fail "Valid raw Ed25519 signature was rejected"
+pass "Valid raw 64-byte Ed25519 signature verified"
+
+# Valid base64-encoded Ed25519 .sig MUST pass
+cp "$c4_zip.sig.b64" "$c4_zip.sig"
+run_verify_sig "$c4_zip" false "" || fail "Valid base64 Ed25519 signature was rejected"
+pass "Valid base64-encoded Ed25519 signature verified"
+
+# Bundled root-level release-signing-pubkey.pem MUST also enforce Ed25519 verification
+rm -f "$c4_deploy/secrets/release-signing-pubkey.pem"
+openssl pkey -in "$c4_dir/release-priv.pem" -pubout -out "$c4_deploy/release-signing-pubkey.pem" >/dev/null 2>&1
+rm -f "$c4_zip.sig"
+if run_verify_sig "$c4_zip" false "" >/dev/null 2>&1; then
+    fail "Unsigned ZIP was accepted when bundled release-signing-pubkey.pem is present"
+fi
+cp "$c4_zip.sig.raw" "$c4_zip.sig"
+run_verify_sig "$c4_zip" false "" || fail "Valid Ed25519 signature rejected with bundled release-signing-pubkey.pem"
+pass "Bundled root-level release-signing-pubkey.pem enforces Ed25519 signature verification"
+
+# 1c-2. Multi-key PEM bridge rotation (2-key bundle accepts key1 & key2, rejects key3; 0-key & >16-key rejected)
+openssl genpkey -algorithm ED25519 -out "$c4_dir/release-priv-2.pem" >/dev/null 2>&1
+openssl pkey -in "$c4_dir/release-priv-2.pem" -pubout -out "$c4_dir/release-pub-2.pem" >/dev/null 2>&1
+openssl genpkey -algorithm ED25519 -out "$c4_dir/release-priv-3.pem" >/dev/null 2>&1
+openssl pkeyutl -sign -inkey "$c4_dir/release-priv-2.pem" -rawin -in "$c4_zip" -out "$c4_zip.sig.key2"
+openssl pkeyutl -sign -inkey "$c4_dir/release-priv-3.pem" -rawin -in "$c4_zip" -out "$c4_zip.sig.key3"
+cat "$c4_deploy/release-signing-pubkey.pem" "$c4_dir/release-pub-2.pem" >"$c4_dir/bridge-pubkeys.pem"
+cp "$c4_dir/bridge-pubkeys.pem" "$c4_deploy/release-signing-pubkey.pem"
+
+cp "$c4_zip.sig.raw" "$c4_zip.sig"
+run_verify_sig "$c4_zip" false "" || fail "2-key bridge PEM rejected signature from key #1"
+cp "$c4_zip.sig.key2" "$c4_zip.sig"
+run_verify_sig "$c4_zip" false "" || fail "2-key bridge PEM rejected signature from key #2"
+cp "$c4_zip.sig.key3" "$c4_zip.sig"
+if run_verify_sig "$c4_zip" false "" >/dev/null 2>&1; then
+    fail "2-key bridge PEM accepted signature from untrusted key #3"
+fi
+printf 'not-a-pem-key\n' >"$c4_deploy/release-signing-pubkey.pem"
+cp "$c4_zip.sig.raw" "$c4_zip.sig"
+if run_verify_sig "$c4_zip" false "" >/dev/null 2>&1; then
+    fail "Empty/invalid PEM key bundle was accepted"
+fi
+: >"$c4_dir/too-many-keys.pem"
+for _i in $(seq 1 17); do
+    cat "$c4_dir/release-pub-2.pem" >>"$c4_dir/too-many-keys.pem"
+done
+cp "$c4_dir/too-many-keys.pem" "$c4_deploy/release-signing-pubkey.pem"
+cp "$c4_zip.sig.key2" "$c4_zip.sig"
+if run_verify_sig "$c4_zip" false "" >/dev/null 2>&1; then
+    fail "PEM key bundle exceeding 16 keys was accepted"
+fi
+pass "Multi-key PEM bridge rotation accepts pinned keys 1 & 2 and rejects key 3, 0-key, and >16-key bundles"
+
+# 1c-3. tools/init-release-signing-key.sh (refuses inside-git, initial, --rotate, refuses accidental overwrite)
+init_repo="$c4_dir/fake-repo"
+init_keys="$c4_dir/offline-keys"
+mkdir -p "$init_repo/tools" "$init_repo/dist/release"
+cp "$repo_root/tools/init-release-signing-key.sh" "$init_repo/tools/init-release-signing-key.sh"
+chmod +x "$init_repo/tools/init-release-signing-key.sh"
+if bash "$init_repo/tools/init-release-signing-key.sh" --out-dir "$init_repo/leaked-keys" >/dev/null 2>&1; then
+    fail "init-release-signing-key.sh allowed writing private key inside git checkout"
+fi
+bash "$init_repo/tools/init-release-signing-key.sh" --out-dir "$init_keys" --repo "ORNL/oscar" >/dev/null
+[[ -s "$init_repo/dist/release/release-signing-pubkey.pem" ]] || fail "init-release-signing-key.sh did not write pinned pubkey"
+priv_count=$(find "$init_keys" -maxdepth 1 -name 'oscar-release-signing-*.key.pem' | wc -l)
+[[ $priv_count -eq 1 ]] || fail "Expected 1 generated private key, found $priv_count"
+priv_perm=$(stat -c '%a' "$init_keys"/oscar-release-signing-*.key.pem)
+[[ $priv_perm == "600" ]] || fail "Generated private key permission was $priv_perm (expected 600)"
+if bash "$init_repo/tools/init-release-signing-key.sh" --out-dir "$init_keys" >/dev/null 2>&1; then
+    fail "init-release-signing-key.sh overwrote existing pubkey without --rotate or --force"
+fi
+sleep 1
+bash "$init_repo/tools/init-release-signing-key.sh" --out-dir "$init_keys" --rotate >/dev/null
+key_blocks=$(grep -c '^-----BEGIN PUBLIC KEY-----$' "$init_repo/dist/release/release-signing-pubkey.pem")
+[[ $key_blocks -eq 2 ]] || fail "Expected 2 PEM blocks after --rotate, found $key_blocks"
+pass "tools/init-release-signing-key.sh blocks in-repo keys, sets 0600, and appends cleanly with --rotate"
+
+# OSCAR_REQUIRE_SIGNED_UPDATES=true without pubkey MUST fail closed
+rm -f "$c4_deploy/release-signing-pubkey.pem"
+if run_verify_sig "$c4_zip" true "" >/dev/null 2>&1; then
+    fail "OSCAR_REQUIRE_SIGNED_UPDATES=true did not fail closed when pubkey missing"
+fi
+pass "OSCAR_REQUIRE_SIGNED_UPDATES=true fails closed without pubkey"
+
+# 1d. release.yml Ed25519 signing step contract, multi-key bridge support & YAML syntax
+python3 - "$repo_root/.github/workflows/release.yml" "$repo_root/dist/release/oscar-update.ps1" <<'PY' || fail "release.yml / oscar-update.ps1 C-4 Ed25519 signing contract check failed"
+import sys, pathlib
+txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+for needle in (
+    "id: sign_release",
+    "OSCAR_RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.OSCAR_RELEASE_SIGNING_PRIVATE_KEY }}",
+    "openssl pkeyutl -sign -inkey",
+    "openssl pkeyutl -verify -pubin -inkey",
+    "derived_norm not in blocks",
+    "required_files+=(release-signing-pubkey.pem)",
+    "${{ steps.sign_release.outputs.sig_files }}",
+):
+    assert needle in txt, f"Missing expected release.yml C-4 snippet: {needle}"
+ps1 = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+for needle in (
+    "-----BEGIN PUBLIC KEY-----",
+    "$pemMatches.Count -gt 16",
+    "UTF8Encoding($false)",
+    'key-{0:D2}.pem',
+):
+    assert needle in ps1, f"Missing expected oscar-update.ps1 multi-key snippet: {needle}"
+try:
+    import yaml
+    doc = yaml.safe_load(txt)
+    assert isinstance(doc, dict) and "jobs" in doc
+except ImportError:
+    pass
+PY
+pass "release.yml and oscar-update.ps1 multi-key Ed25519 signing contracts verified"
+
+# ------------------------------------------------------------------------------
+# 2. C-5: Symlink / TOCTOU resistance in update, sandbox, and USB backup bridges
+# ------------------------------------------------------------------------------
+echo "--- [C-5] Bridge symlink & TOCTOU resistance ---"
+c5_dir="$work_dir/c5"
+mkdir -p "$c5_dir/update-bridge/staged" "$c5_dir/sandbox-bridge" "$c5_dir/usb-bridge" "$c5_dir/lock"
+c5_sentinel="$c5_dir/host-root-sentinel.txt"
+printf 'UNTOUCHED-HOST-SECRET\n' >"$c5_sentinel"
+
+# 2a. oscar-update.sh: symlinked request.json & status.json MUST NOT touch sentinel
+ln -s "$c5_sentinel" "$c5_dir/update-bridge/request.json"
+ln -s "$c5_sentinel" "$c5_dir/update-bridge/status.json"
+OSCAR_UPDATE_ALLOW_NONROOT=1 OSCAR_UPDATE_CONTROL_DIR="$c5_dir/update-bridge" OSCAR_UPDATE_LOCK_DIR="$c5_dir/lock" \
+    bash "$c4_deploy/oscar-update.sh" poll-bridge >/dev/null 2>&1 || true
+[[ $(cat "$c5_sentinel") == 'UNTOUCHED-HOST-SECRET' ]] || fail "oscar-update.sh followed symlink into host sentinel!"
+[[ ! -L "$c5_dir/update-bridge/request.json" ]] || fail "oscar-update.sh did not clear symlinked request.json"
+pass "oscar-update.sh rejected symlinked request.json/status.json without touching sentinel"
+
+# 2b. oscar-update.sh: symlinked staged ZIP MUST be rejected
+ln -s "$c5_sentinel" "$c5_dir/update-bridge/staged/oscar-4.0.1.zip"
+sentinel_sha=$(sha256sum "$c5_sentinel" | awk '{print $1}')
+printf '{"action":"upgrade-staged","bundleFileName":"oscar-4.0.1.zip","expectedSha256":"%s"}\n' "$sentinel_sha" >"$c5_dir/update-bridge/request.json"
+OSCAR_UPDATE_ALLOW_NONROOT=1 OSCAR_UPDATE_CONTROL_DIR="$c5_dir/update-bridge" OSCAR_UPDATE_LOCK_DIR="$c5_dir/lock" \
+    bash "$c4_deploy/oscar-update.sh" poll-bridge >/dev/null 2>&1 || true
+grep -Fq '"state": "FAILED"' "$c5_dir/update-bridge/status.json" || fail "Symlinked staged ZIP was not rejected"
+grep -Fq 'symlink/non-regular' "$c5_dir/update-bridge/status.json" || fail "Unexpected failure reason for symlinked staged ZIP"
+[[ $(cat "$c5_sentinel") == 'UNTOUCHED-HOST-SECRET' ]] || fail "Symlinked staged ZIP modified sentinel"
+pass "oscar-update.sh rejected symlinked staged bundle ZIP"
+
+# 2c. oscar-sandbox.sh: symlinked status.json replaced atomically without following symlink
+ln -s "$c5_sentinel" "$c5_dir/sandbox-bridge/status.json"
+ln -s "$c5_sentinel" "$c5_dir/sandbox-bridge/request.json"
+bash -c '
+    set -euo pipefail
+    eval "$(sed -n "/^sandbox_bridge_helper()/,/^}/p" "$1")"
+    sandbox_bridge_helper write-file "$2" status.json 0644 <<< "{\"state\":\"stopped\"}"
+    popped=$(sandbox_bridge_helper pop-request "$2" request.json || true)
+    [[ -z $popped ]]
+' _ "$repo_root/dist/release/oscar-sandbox.sh" "$c5_dir/sandbox-bridge"
+[[ $(cat "$c5_sentinel") == 'UNTOUCHED-HOST-SECRET' ]] || fail "oscar-sandbox.sh followed symlink into host sentinel!"
+[[ -f "$c5_dir/sandbox-bridge/status.json" && ! -L "$c5_dir/sandbox-bridge/status.json" ]] || fail "oscar-sandbox.sh did not replace symlinked status.json with regular file"
+pass "oscar-sandbox.sh rejected symlinked request.json and atomically replaced symlinked status.json"
+
+# 2d. oscar-usb-backup.sh: symlinked status.json/request.json safe
+ln -s "$c5_sentinel" "$c5_dir/usb-bridge/status.json"
+ln -s "$c5_sentinel" "$c5_dir/usb-bridge/request.json"
+bash -c '
+    set -euo pipefail
+    eval "$(sed -n "/^usb_bridge_helper()/,/^}/p" "$1")"
+    usb_bridge_helper write-file "$2" status.json 0644 <<< "{\"status\":\"IDLE\"}"
+    popped=$(usb_bridge_helper pop-request "$2" request.json || true)
+    [[ -z $popped ]]
+' _ "$repo_root/dist/release/oscar-usb-backup.sh" "$c5_dir/usb-bridge"
+[[ $(cat "$c5_sentinel") == 'UNTOUCHED-HOST-SECRET' ]] || fail "oscar-usb-backup.sh followed symlink into host sentinel!"
+[[ -f "$c5_dir/usb-bridge/status.json" && ! -L "$c5_dir/usb-bridge/status.json" ]] || fail "oscar-usb-backup.sh did not replace symlinked status.json"
+pass "oscar-usb-backup.sh rejected symlinked request.json and atomically replaced symlinked status.json"
+
+# ------------------------------------------------------------------------------
+# 3. C-6 & H-9: Windows PowerShell injection/ACL hardening + Sandbox ephemeral TLS
+# ------------------------------------------------------------------------------
+echo "--- [C-6 & H-9] Sandbox ephemeral TLS & Windows PowerShell hardening ---"
+# 3a. Sandbox generates fresh ephemeral TLS keypair (never copies production server.key)
+h9_dir="$work_dir/h9"
+h9_deploy="$h9_dir/deploy"
+h9_rt="$h9_dir/runtime"
+mkdir -p "$h9_deploy/tls" "$h9_deploy/secrets" "$h9_rt"
+openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$h9_deploy/tls/server.key" -out "$h9_deploy/tls/server.crt" \
+    -days 30 -subj "/CN=prod.example.invalid" >/dev/null 2>&1
+cp "$repo_root/dist/release/oscar-sandbox.sh" "$h9_deploy/oscar-sandbox.sh"
+printf 'OSCAR_VERSION=4.0.1\nOSCAR_HOSTNAME=prod.example.invalid\n' >"$h9_deploy/.env"
+bash -c '
+    set -euo pipefail
+    script_dir=$1; runtime_dir=$2; prod_state_volume=nonexistent_vol_for_test
+    fail() { printf "ERR: %s\n" "$*" >&2; exit 1; }
+    oscar_version() { printf "4.0.1"; }
+    eval "$(sed -n "/^env_value()/,/^}/p" "$script_dir/oscar-sandbox.sh")"
+    eval "$(sed -n "/^prepare_sandbox_secrets_and_tls()/,/^}/p" "$script_dir/oscar-sandbox.sh")"
+    prepare_sandbox_secrets_and_tls "SandboxTestPass!2026"
+' _ "$h9_deploy" "$h9_rt"
+[[ -s "$h9_rt/tls/private-key.pem" && -s "$h9_rt/tls/certificate.pem" ]] || fail "Sandbox failed to generate ephemeral TLS keypair"
+if cmp -s "$h9_deploy/tls/server.key" "$h9_rt/tls/private-key.pem"; then
+    fail "Sandbox copied production tls/server.key instead of generating ephemeral keypair!"
+fi
+if cmp -s "$h9_deploy/tls/server.crt" "$h9_rt/tls/certificate.pem"; then
+    fail "Sandbox copied production tls/server.crt instead of generating ephemeral certificate!"
+fi
+openssl x509 -in "$h9_rt/tls/certificate.pem" -noout -subject | grep -Fq 'prod.example.invalid' || fail "Ephemeral sandbox cert missing expected CN"
+pass "oscar-sandbox.sh generates fresh ephemeral TLS keypair distinct from production server.key"
+
+# 3b. PowerShell C-6 & H-9 checks across all hardened .ps1 scripts
+python3 - "$repo_root" <<'PY'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1]) / "dist" / "release"
+
+update_ps1 = (root / "oscar-update.ps1").read_text(encoding="utf-8")
+assert r"oscar-[0-9A-Za-z._-]+\.zip" in update_ps1, "C-6: strict bundleLeaf regex missing in oscar-update.ps1"
+assert "-c $copyScript -- $bundleLeaf" in update_ps1, "C-6: positional arg '-- $bundleLeaf' missing in oscar-update.ps1"
+assert "stagedTmpDir" in update_ps1 and "${stagedTmpDir}:/hosttmp" in update_ps1, "C-6: isolated temp dir mount missing in oscar-update.ps1"
+assert "Expand-ValidatedReleaseZip" in update_ps1, "H-11: Zip-Slip validator missing in oscar-update.ps1"
+assert "Assert-ReleaseSignature" in update_ps1, "C-4: Ed25519 signature verifier missing in oscar-update.ps1"
+assert "Test-ValidSha256Hex" in update_ps1, "C-4: mandatory SHA-256 validator missing in oscar-update.ps1"
+
+for rel in ["oscar-sandbox.ps1", "oscar-update.ps1", "oscar-remote-access.ps1", "oscar-usb-backup.ps1"]:
+    txt = (root / rel).read_text(encoding="utf-8")
+    assert "Protect-OscarSecretPath" in txt, f"H-9: Protect-OscarSecretPath missing in {rel}"
+    assert "/inheritance:r" in txt and "*S-1-5-18" in txt and "*S-1-5-32-544" in txt, f"H-9: icacls lockdown missing in {rel}"
+
+sandbox_ps1 = (root / "oscar-sandbox.ps1").read_text(encoding="utf-8")
+assert "server.key" not in sandbox_ps1 or "Copy-Item" not in "\n".join(
+    line for line in sandbox_ps1.splitlines() if "server.key" in line
+), "H-9: oscar-sandbox.ps1 still copies production server.key"
+
+# Guard against PowerShell cat /run/secrets regression (OSCAR design invariant)
+for ps1 in root.rglob("*.ps1"):
+    txt = ps1.read_text(encoding="utf-8")
+    assert "cat /run/secrets/" not in txt, f"Invariant violation: 'cat /run/secrets/' found in {ps1}"
+PY
+pass "Windows .ps1 scripts enforce C-4/C-6/H-9/H-11 hardening and zero cat /run/secrets regressions"
+
+# ------------------------------------------------------------------------------
+# 4. H-10 & M-12: USB backup export-backup-key authorization gate + LATEST traversal
+# ------------------------------------------------------------------------------
+echo "--- [H-10 & M-12] USB backup key-export host gate & LATEST snapshot_id validation ---"
+h10_dir="$work_dir/h10"
+h10_marker="$h10_dir/key-export.allow"
+mkdir -p "$h10_dir"
+
+# Default: unauthorized
+if OSCAR_USB_KEY_EXPORT_MARKER="$h10_marker" bash -c '
+    set -euo pipefail
+    script_dir=$2
+    eval "$(sed -n "/^env_value()/,/^}/p" "$1")"
+    eval "$(sed -n "/^key_export_marker_file()/,/^}/p" "$1")"
+    eval "$(sed -n "/^is_bridge_key_export_authorized()/,/^}/p" "$1")"
+    is_bridge_key_export_authorized
+' _ "$repo_root/dist/release/oscar-usb-backup.sh" "$h10_dir"; then
+    fail "export-backup-key authorized by default without host approval!"
+fi
+pass "export-backup-key fails closed by default"
+
+# Expired marker: unauthorized
+printf '1000000000\n' >"$h10_marker"
+chmod 0600 "$h10_marker"
+if OSCAR_USB_KEY_EXPORT_MARKER="$h10_marker" bash -c '
+    set -euo pipefail
+    script_dir=$2
+    eval "$(sed -n "/^env_value()/,/^}/p" "$1")"
+    eval "$(sed -n "/^key_export_marker_file()/,/^}/p" "$1")"
+    eval "$(sed -n "/^is_bridge_key_export_authorized()/,/^}/p" "$1")"
+    is_bridge_key_export_authorized
+' _ "$repo_root/dist/release/oscar-usb-backup.sh" "$h10_dir"; then
+    fail "Expired key-export marker was accepted!"
+fi
+pass "Expired export-backup-key marker rejected"
+
+# Fresh TTL marker via authorize-key-export: authorized, then revoked
+OSCAR_USB_KEY_EXPORT_MARKER="$h10_marker" bash -c '
+    set -euo pipefail
+    script_dir=$2
+    fail() { printf "ERR: %s\n" "$*" >&2; exit 1; }
+    require_root() { :; }
+    eval "$(sed -n "/^env_value()/,/^}/p" "$1")"
+    eval "$(sed -n "/^key_export_marker_file()/,/^}/p" "$1")"
+    eval "$(sed -n "/^is_bridge_key_export_authorized()/,/^}/p" "$1")"
+    eval "$(sed -n "/^cmd_authorize_key_export()/,/^}/p" "$1")"
+    cmd_authorize_key_export --ttl-seconds 120 >/dev/null
+    is_bridge_key_export_authorized
+    cmd_authorize_key_export --revoke >/dev/null
+    if is_bridge_key_export_authorized; then exit 1; fi
+' _ "$repo_root/dist/release/oscar-usb-backup.sh" "$h10_dir"
+pass "authorize-key-export grants short-lived approval and --revoke clears it"
+
+# M-12: snapshot_id validation rejects traversal
+for bad_snap in "../../etc/passwd" "../escape" ".hidden" "snap/sub" "bad;cmd"; do
+    if bash -c '
+        set -euo pipefail
+        eval "$(sed -n "/^valid_snapshot_id()/,/^}/p" "$1")"
+        valid_snapshot_id "$2"
+    ' _ "$repo_root/dist/release/oscar-usb-backup.sh" "$bad_snap"; then
+        fail "M-12: malicious snapshot_id accepted: $bad_snap"
+    fi
+done
+bash -c '
+    set -euo pipefail
+    eval "$(sed -n "/^valid_snapshot_id()/,/^}/p" "$1")"
+    valid_snapshot_id "20261130T020000Z-abc12345"
+' _ "$repo_root/dist/release/oscar-usb-backup.sh" || fail "Valid snapshot_id rejected"
+pass "M-12: external USB LATEST snapshot_id rejects path traversal and accepts valid IDs"
+
+# ------------------------------------------------------------------------------
+# 5. H-11: Zip-Slip / Symlink extraction rejection & Nginx gateway hardening
+# ------------------------------------------------------------------------------
+echo "--- [H-11] Zip-Slip / Symlink validation & Nginx default.conf ---"
+h11_dir="$work_dir/h11"
+mkdir -p "$h11_dir"
+python3 - "$h11_dir" <<'PY'
+import pathlib, stat, zipfile, sys
+
+d = pathlib.Path(sys.argv[1])
+
+with zipfile.ZipFile(d / "traversal.zip", "w") as zf:
+    zf.writestr("../../pwned.txt", "boom")
+
+with zipfile.ZipFile(d / "absolute.zip", "w") as zf:
+    zf.writestr("/tmp/pwned.txt", "boom")
+
+with zipfile.ZipFile(d / "symlink.zip", "w") as zf:
+    zi = zipfile.ZipInfo("oscar-4.0.1/evil-link")
+    zi.create_system = 3
+    zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+    zf.writestr(zi, "/etc/passwd")
+PY
+
+# 5a. oscar-update.sh validate_and_extract_release_zip rejects all three
+for bad_zip in traversal.zip absolute.zip symlink.zip; do
+    dest="$h11_dir/out-upd-$bad_zip"
+    mkdir -p "$dest"
+    if bash -c '
+        set -euo pipefail
+        eval "$(sed -n "/^validate_and_extract_release_zip()/,/^}/p" "$1")"
+        validate_and_extract_release_zip "$2" "$3"
+    ' _ "$repo_root/dist/release/oscar-update.sh" "$h11_dir/$bad_zip" "$dest" >/dev/null 2>&1; then
+        fail "oscar-update.sh accepted malicious archive: $bad_zip"
+    fi
+    [[ ! -e "$h11_dir/pwned.txt" && ! -e /tmp/pwned.txt ]] || fail "Zip-Slip escaped extraction!"
+done
+pass "oscar-update.sh rejects Zip-Slip traversal, absolute paths, and symlinks pre-extraction"
+
+# 5b. user-data.yaml embedded Python extractor rejects all three
+python3 - "$repo_root/dist/release/ubuntu/autoinstall/user-data.yaml" "$h11_dir" <<'PY'
+import pathlib, subprocess, sys, yaml
+
+ud = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+extract_cmd = next(
+    c for c in ud["autoinstall"]["late-commands"]
+    if isinstance(c, str) and "<<'PYZ'" in c
+)
+snippet = extract_cmd.split("<<'PYZ'\n", 1)[1].split("\nPYZ", 1)[0]
+snippet = snippet.replace('pathlib.Path("/target/srv/oscar")', 'pathlib.Path(sys.argv[2])')
+d = pathlib.Path(sys.argv[2])
+for name in ("traversal.zip", "absolute.zip", "symlink.zip"):
+    out = d / f"out-ud-{name}"
+    out.mkdir()
+    res = subprocess.run([sys.executable, "-c", snippet, str(d / name), str(out)], capture_output=True, text=True)
+    assert res.returncode != 0, f"user-data.yaml extractor accepted malicious archive: {name}"
+PY
+pass "user-data.yaml offline bundle extractor rejects Zip-Slip traversal, absolute paths, and symlinks"
+
+# 5c. Nginx default.conf hardening & syntax test
+python3 - "$repo_root/dist/release/docker/gateway/default.conf" <<'PY'
+import pathlib, re, sys
+
+conf = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+assert "server_tokens off;" in conf, "server_tokens off missing"
+assert "client_max_body_size 16m;" in conf, "global client_max_body_size 16m missing"
+assert "Strict-Transport-Security" in conf, "HSTS header missing"
+assert "X-Content-Type-Options nosniff" in conf, "nosniff missing"
+assert "Referrer-Policy no-referrer" in conf, "Referrer-Policy missing"
+assert "map $uri $oscar_content_security_policy" in conf, "Viewer-scoped CSP map missing"
+assert "add_header Content-Security-Policy $oscar_content_security_policy always;" in conf, "CSP add_header missing"
+# Verify 2g body limit appears ONLY in the 5 upload location blocks
+locs_with_2g = re.findall(r"location\s+\^~\s+([^\s{]+)\s*\{[^}]*client_max_body_size\s+2g;", conf, re.S)
+expected = {
+    "/sensorhub/buckets/videos/",
+    "/sensorhub/buckets/",
+    "/sensorhub/oscar/extensions/",
+    "/sensorhub/oscar/system-update/",
+    "/sensorhub/oscar/update/",
+}
+assert set(locs_with_2g) == expected, f"Unexpected 2g locations: {locs_with_2g}"
+assert conf.count("client_max_body_size 2g;") == len(expected), "2g body limit leaked outside upload routes"
+PY
+
+if command -v docker >/dev/null 2>&1 && docker image inspect nginx/nginx-unprivileged:1.30.8-alpine >/dev/null 2>&1; then
+    nginx_tmp="$h11_dir/nginx-test"
+    mkdir -p "$nginx_tmp"
+    openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$nginx_tmp/tls_private_key.pem" -out "$nginx_tmp/tls_certificate.pem" \
+        -days 1 -subj "/CN=localhost" >/dev/null 2>&1
+    chmod 0644 "$nginx_tmp/tls_private_key.pem" "$nginx_tmp/tls_certificate.pem"
+    sed 's/\${OSCAR_HTTPS_PORT}/443/g; s/server oscar:8282;/server 127.0.0.1:8282;/g' \
+        "$repo_root/dist/release/docker/gateway/default.conf" >"$nginx_tmp/default.conf"
+    docker run --rm --network none \
+        -v "$nginx_tmp/default.conf:/etc/nginx/conf.d/default.conf:ro" \
+        -v "$nginx_tmp/tls_certificate.pem:/run/secrets/tls_certificate.pem:ro" \
+        -v "$nginx_tmp/tls_private_key.pem:/run/secrets/tls_private_key.pem:ro" \
+        nginx/nginx-unprivileged:1.30.8-alpine nginx -t >/dev/null 2>&1 || fail "nginx -t failed on hardened default.conf"
+    pass "Nginx default.conf passes live nginx -t and scopes 2g body limit + Viewer CSP + HSTS"
+else
+    pass "Nginx default.conf static assertions passed (nginx image not cached for live nginx -t)"
+fi
+
+# ------------------------------------------------------------------------------
+# 6. H-12 & M-5: CI workflow supply-chain & staging certification hardening
+# ------------------------------------------------------------------------------
+echo "--- [H-12 & M-5] GitHub Actions workflows hardening ---"
+python3 - "$repo_root/.github/workflows/staging-50-lane-certification.yml" "$repo_root/.github/workflows/release.yml" <<'PY'
+import pathlib, sys, yaml
+
+staging = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+release = yaml.safe_load(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+
+assert release.get("permissions") == {"contents": "read"}, f"M-5: release.yml top-level permissions wrong: {release.get('permissions')}"
+
+staging_txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+assert "^[0-9a-fA-F]{7,40}$" in staging_txt, "H-12: raw commit SHA rejection missing"
+assert "^oscar-[0-9A-Za-z._-]{1,96}\\.zip$" in staging_txt, "H-12: BRANCH_ZIP_NAME regex validation missing"
+assert "^[0-9a-f]{64}$" in staging_txt, "H-12: BRANCH_ZIP_SHA256 regex validation missing"
+assert "^branch-[0-9A-Za-z._-]{1,80}$" in staging_txt, "H-12: BRANCH_BUILD_LABEL regex validation missing"
+PY
+pass "staging-50-lane-certification.yml and release.yml YAML + H-12/M-5 guards verified"
+
+# ------------------------------------------------------------------------------
+# 7. M-4, M-7, M-8: USB credential hardening, PBKDF2-SHA256, config.json 0600
+# ------------------------------------------------------------------------------
+echo "--- [M-4, M-7, M-8] USB hardening, PBKDF2-SHA256, and config.json 0600 ---"
+m4_dir="$work_dir/m4"
+mkdir -p "$m4_dir"
+# 7a. SSH key with quotes/backslashes produces valid YAML
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest "quoted\\comment" user@host\n' >"$m4_dir/quoted.pub"
+bash "$repo_root/dist/release/ubuntu/create-autoinstall-usb.sh" \
+    --hostname m4-host --username siteadmin --ssh-key-file "$m4_dir/quoted.pub" \
+    --render-user-data-only "$m4_dir/user-data.yaml" >/dev/null
+python3 - "$m4_dir/user-data.yaml" <<'PY'
+import pathlib, sys, yaml
+doc = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+keys = doc["autoinstall"]["ssh"]["authorized-keys"]
+assert len(keys) == 1 and '"quoted\\comment"' in keys[0], f"SSH key YAML escaping broke: {keys}"
+pw = doc["autoinstall"]["identity"]["password"]
+assert "$6$oscar3110field$" not in pw and pw.startswith("$6$"), f"Template default password leaked: {pw}"
+PY
+pass "SSH key YAML escaping and random per-USB password verified"
+
+# 7b. One-Sheet PDF writer MUST NOT follow symlinks
+m4_pdf_sentinel="$m4_dir/pdf-sentinel.txt"
+printf 'UNTOUCHED-PDF-TARGET\n' >"$m4_pdf_sentinel"
+ln -s "$m4_pdf_sentinel" "$m4_dir/handover.pdf"
+bash "$repo_root/dist/release/ubuntu/create-autoinstall-usb.sh" \
+    --hostname m4-host --username siteadmin \
+    --render-one-sheet-pdf-only "$m4_dir/handover.pdf" >/dev/null
+[[ $(cat "$m4_pdf_sentinel") == 'UNTOUCHED-PDF-TARGET' ]] || fail "M-4: PDF writer followed symlink into sentinel!"
+[[ -f "$m4_dir/handover.pdf" && ! -L "$m4_dir/handover.pdf" ]] || fail "M-4: symlinked PDF path was not replaced safely"
+pass "Technician One-Sheet PDF writer refuses to follow symlinks"
+
+# 7c. M-7 entrypoint.sh & oscar-setup.sh config.json.bak* 0600 enforcement
+grep -Fq 'config.json.bak*' "$repo_root/dist/release/docker/oscar/entrypoint.sh" || fail "M-7: entrypoint.sh missing config.json.bak* 0600 enforcement"
+grep -Fq 'harden_runtime_config_permissions' "$repo_root/dist/release/oscar-setup.sh" || fail "M-7: oscar-setup.sh missing harden_runtime_config_permissions"
+grep -Fq 'chmod 600 "$script_dir/secrets/backup-key.txt"' "$repo_root/dist/release/oscar-setup.sh" || fail "M-7: backup-key.txt not tightened to 0600"
+pass "M-7: entrypoint.sh and oscar-setup.sh enforce 0600 on config.json, config.json.bak*, and backup-key.txt"
+
+# 7d. M-8: security-utils PBKDF2WithHmacSHA256 (310,000) & legacy SHA-1 compatibility
+if command -v javac >/dev/null 2>&1; then
+    jetty_jar=$(find "${HOME}/.gradle/caches" -name "jetty-util-[0-9]*.jar" 2>/dev/null | head -n 1 || true)
+    if [[ -n $jetty_jar ]]; then
+        cls_dir="$work_dir/sec-utils-cls"
+        mkdir -p "$cls_dir/META-INF/services"
+        javac -cp "$jetty_jar" -d "$cls_dir" \
+            "$repo_root"/security-utils/src/main/java/com/botts/impl/security/PBKDF2*.java
+        cp "$repo_root/security-utils/src/main/resources/META-INF/services/org.eclipse.jetty.util.security.CredentialProvider" \
+            "$cls_dir/META-INF/services/"
+        gen_hash=$(printf 'OscarHardenedAdmin!2026\n' | java -cp "$cls_dir:$jetty_jar" com.botts.impl.security.PBKDF2CredentialProvider)
+        [[ $gen_hash == PBKDF2WithHmacSHA256:310000:* ]] || fail "PBKDF2CredentialProvider emitted unexpected format: $gen_hash"
+        legacy_hash=$(python3 -c 'import hashlib,base64,os; s=os.urandom(16); dk=hashlib.pbkdf2_hmac("sha1", b"LegacyPass!2025", s, 65536, dklen=16); print("PBKDF2WithHmacSHA1:16:" + base64.b64encode(s).decode() + ":" + base64.b64encode(dk).decode())')
+        cat >"$cls_dir/VerifyPbkdf2.java" <<'JAVA'
+import org.eclipse.jetty.util.security.Credential;
+public class VerifyPbkdf2 {
+    public static void main(String[] args) {
+        if (!Credential.getCredential(args[0]).check("OscarHardenedAdmin!2026")) throw new AssertionError("sha256 check failed");
+        if (Credential.getCredential(args[0]).check("wrong")) throw new AssertionError("sha256 wrong accepted");
+        if (!Credential.getCredential(args[1]).check("LegacyPass!2025")) throw new AssertionError("sha1 legacy failed");
+        String bad = "PBKDF2WithHmacSHA256:999999999:AAAA:BBBB";
+        if (Credential.getCredential(bad).check(bad)) throw new AssertionError("malformed hash fell back to plaintext");
+    }
+}
+JAVA
+        javac -cp "$cls_dir:$jetty_jar" -d "$cls_dir" "$cls_dir/VerifyPbkdf2.java"
+        java -cp "$cls_dir:$jetty_jar" VerifyPbkdf2 "$gen_hash" "$legacy_hash"
+        pass "M-8: security-utils PBKDF2WithHmacSHA256 (310,000), legacy SHA-1, and fail-closed checks verified"
+    fi
+fi
+
+# ------------------------------------------------------------------------------
+# 8. BuildKit local-context stale-mtime defense (Gradle 9 1980-02-01 ZIP timestamps)
+# ------------------------------------------------------------------------------
+echo "--- [BuildKit] Release ZIP timestamps & pre-build mtime refresh ---"
+bk_dir="$work_dir/buildkit-mtime"
+mkdir -p "$bk_dir/osh-node-oscar/web" "$bk_dir/docker/oscar" "$bk_dir/postgis"
+printf '<html>old</html>\n' >"$bk_dir/osh-node-oscar/web/index.html"
+printf 'FROM scratch\n' >"$bk_dir/docker/oscar/Dockerfile"
+printf 'SELECT 1;\n' >"$bk_dir/postgis/init.sql"
+printf 'outside\n' >"$bk_dir/outside.txt"
+ln -s "$bk_dir/outside.txt" "$bk_dir/osh-node-oscar/web/link.txt"
+touch -d '1980-02-01 00:00:00 UTC' \
+    "$bk_dir/osh-node-oscar/web/index.html" \
+    "$bk_dir/docker/oscar/Dockerfile" \
+    "$bk_dir/postgis/init.sql" \
+    "$bk_dir/outside.txt"
+bash -c '
+    set -euo pipefail
+    script_dir=$2
+    eval "$(sed -n "/^refresh_build_context_mtimes()/,/^}/p" "$1")"
+    refresh_build_context_mtimes
+' _ "$repo_root/dist/release/oscar-setup.sh" "$bk_dir"
+python3 - "$bk_dir" "$repo_root" <<'PY'
+import os, pathlib, sys
+
+bk = pathlib.Path(sys.argv[1])
+repo = pathlib.Path(sys.argv[2])
+for rel in ("osh-node-oscar/web/index.html", "docker/oscar/Dockerfile", "postgis/init.sql"):
+    st = os.stat(bk / rel)
+    assert st.st_mtime > 1_700_000_000, f"Expected refreshed mtime on {rel}, got {st.st_mtime}"
+outside_st = os.stat(bk / "outside.txt")
+assert outside_st.st_mtime < 400_000_000, f"refresh_build_context_mtimes followed symlink! mtime={outside_st.st_mtime}"
+
+gradle_txt = (repo / "build.gradle").read_text(encoding="utf-8")
+assert "preserveFileTimestamps = true" in gradle_txt, "build.gradle missing preserveFileTimestamps = true"
+ps1_txt = (repo / "dist/release/oscar-setup.ps1").read_text(encoding="utf-8")
+assert "function Update-BuildContextTimestamps" in ps1_txt and "Update-BuildContextTimestamps" in ps1_txt.split("function Build-ConnectedDeploymentImages", 1)[1], "oscar-setup.ps1 missing Update-BuildContextTimestamps"
+upd_sh = (repo / "dist/release/oscar-update.sh").read_text(encoding="utf-8")
+assert "unzip -q -DD" in upd_sh, "oscar-update.sh missing unzip -DD flag"
+PY
+pass "BuildKit stale-mtime defenses verified across build.gradle, oscar-setup.sh/.ps1, and oscar-update.sh"
+
+echo "PASS: All OSCAR 4.0 security hardening regression checks succeeded."

@@ -17,6 +17,48 @@ function Fail([string]$Message) {
     exit 1
 }
 
+function Protect-OscarSecretPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [ValidateSet('None', 'RX', 'F')][string]$DockerUsersAccess = 'None'
+    )
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $isDir = Test-Path -LiteralPath $Path -PathType Container
+    $inherit = if ($isDir) { '(OI)(CI)' } else { '' }
+    $grants = @(
+        $Path,
+        '/inheritance:r',
+        '/grant:r',
+        "*S-1-5-18:${inherit}F",
+        "*S-1-5-32-544:${inherit}F"
+    )
+    try {
+        $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $curSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $grants += "*${curSid}:${inherit}F"
+        }
+    } catch {}
+    if ($DockerUsersAccess -ne 'None') {
+        $prevNet = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try {
+            & net.exe localgroup docker-users *> $null
+            if ($LASTEXITCODE -eq 0) {
+                $grants += "docker-users:${inherit}${DockerUsersAccess}"
+            }
+        } catch {} finally { $ErrorActionPreference = $prevNet }
+    }
+    $grants += '/Q'
+    $prevAcl = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try {
+        & icacls.exe @grants *> $null
+        if ($LASTEXITCODE -ne 0) {
+            throw "icacls.exe failed protecting $Path (exit $LASTEXITCODE)."
+        }
+    } finally { $ErrorActionPreference = $prevAcl }
+}
+
 function Get-EnvFileValue([string]$FilePath, [string]$Key) {
     if (-not (Test-Path -LiteralPath $FilePath)) { return '' }
     foreach ($line in [System.IO.File]::ReadAllLines($FilePath)) {
@@ -103,10 +145,13 @@ function Invoke-TunnelCompose([string[]]$ComposeArgs) {
     if ([string]::IsNullOrWhiteSpace($keyFile)) { $keyFile = Join-Path $raDir 'tunnel-auth-key.txt' }
     if (-not (Test-Path -LiteralPath $keyFile)) {
         [System.IO.File]::WriteAllText($keyFile, '', [System.Text.UTF8Encoding]::new($false))
+        Protect-OscarSecretPath -Path $keyFile -DockerUsersAccess 'RX'
     }
     $stateDir = Get-EnvFileValue $cfgFile 'TUNNEL_STATE_DIR'
     if ([string]::IsNullOrWhiteSpace($stateDir)) { $stateDir = Join-Path $raDir 'state' }
     New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+    Protect-OscarSecretPath -Path $raDir -DockerUsersAccess 'RX'
+    Protect-OscarSecretPath -Path $stateDir -DockerUsersAccess 'F'
 
     $env:TUNNEL_AUTH_KEY_FILE = $keyFile -replace '\\', '/'
     $env:TUNNEL_STATE_DIR = $stateDir -replace '\\', '/'
@@ -176,15 +221,18 @@ OSCAR Remote Access Administration (Headscale / WireGuard Zero-Trust Sidecar)
         $raDir = Get-RemoteAccessDir
         $stateDir = Join-Path $raDir 'state'
         New-Item -ItemType Directory -Force -Path $raDir | Out-Null
+        Protect-OscarSecretPath -Path $raDir -DockerUsersAccess 'RX'
         if (Test-Path -LiteralPath $stateDir) {
             Remove-Item -LiteralPath $stateDir -Recurse -Force
         }
         New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+        Protect-OscarSecretPath -Path $stateDir -DockerUsersAccess 'F'
 
         $keyDest = Join-Path $raDir 'tunnel-auth-key.txt'
         $cfgDest = Join-Path $raDir 'tunnel.env'
 
         [System.IO.File]::WriteAllText($keyDest, $rawKey, [System.Text.UTF8Encoding]::new($false))
+        Protect-OscarSecretPath -Path $keyDest -DockerUsersAccess 'RX'
         $cfgLines = @(
             "TUNNEL_ENABLED=true",
             "TUNNEL_DOMAIN=$domain",
@@ -194,6 +242,7 @@ OSCAR Remote Access Administration (Headscale / WireGuard Zero-Trust Sidecar)
             "TUNNEL_STATE_DIR=$($stateDir -replace '\\', '/')"
         )
         [System.IO.File]::WriteAllLines($cfgDest, $cfgLines, [System.Text.UTF8Encoding]::new($false))
+        Protect-OscarSecretPath -Path $cfgDest -DockerUsersAccess 'None'
 
         $ver = Get-EnvFileValue (Join-Path $ScriptRoot '.env') 'OSCAR_VERSION'
         Ensure-TunnelImage $ver $true
@@ -229,9 +278,13 @@ OSCAR Remote Access Administration (Headscale / WireGuard Zero-Trust Sidecar)
         $stateDir = Join-Path $raDir 'state'
         if (Test-Path -LiteralPath $stateDir) { Remove-Item -LiteralPath $stateDir -Recurse -Force }
         New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+        Protect-OscarSecretPath -Path $raDir -DockerUsersAccess 'RX'
+        Protect-OscarSecretPath -Path $stateDir -DockerUsersAccess 'F'
 
         $rawKey = ([System.IO.File]::ReadAllText($keyFile) -replace '[\r\n\s]', '')
-        [System.IO.File]::WriteAllText((Join-Path $raDir 'tunnel-auth-key.txt'), $rawKey, [System.Text.UTF8Encoding]::new($false))
+        $rotKeyDest = Join-Path $raDir 'tunnel-auth-key.txt'
+        [System.IO.File]::WriteAllText($rotKeyDest, $rawKey, [System.Text.UTF8Encoding]::new($false))
+        Protect-OscarSecretPath -Path $rotKeyDest -DockerUsersAccess 'RX'
         if ((Get-EnvFileValue $cfgFile 'TUNNEL_ENABLED') -eq 'true') {
             Invoke-TunnelCompose @('up', '--detach', '--force-recreate', '--no-build', 'tunnel')
         }

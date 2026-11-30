@@ -2,7 +2,7 @@ apply from: gradle.oshCoreDir + '/common.gradle'
 description = ''
 
 allprojects {
-    version = "4.0.1"
+    version = "4.0.2"
 }
 
 subprojects {
@@ -330,6 +330,7 @@ distributions{
                 include 'ubuntu/netplan/01-single-nic-static.yaml.example'
                 include 'ubuntu/netplan/02-dual-nic-operator-and-sensor-vlan.yaml.example'
                 include 'validate-storage-archive.sh'
+                include 'release-signing-pubkey.pem'
                 include 'verify-bundle.ps1'
                 include 'verify-bundle.sh'
                 filesMatching('.env.example') {
@@ -352,6 +353,14 @@ distributions{
 
         }
     }
+}
+
+tasks.withType(Zip).matching { it.name.endsWith('DistZip') }.configureEach {
+    // Gradle 9 defaults archive tasks to preserveFileTimestamps=false (1980-02-01).
+    // Fixed archive mtimes cause Docker BuildKit's local context transfer (fsutil) to
+    // skip transferring same-size files (such as Next.js HTML routes and rebuilt JARs)
+    // across upgrades, mixing stale and new artifacts even when --no-cache is passed.
+    preserveFileTimestamps = true
 }
 
 apply from: gradle.oshCoreDir + '/release.gradle'

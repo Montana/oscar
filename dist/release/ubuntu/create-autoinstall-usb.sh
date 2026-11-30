@@ -40,7 +40,7 @@ Usage:
       [--luks-passphrase-file FILE] \
       [--require-sudo-password] \
       [--ssh-key-file ~/.ssh/id_ed25519.pub]... [--ssh-keys-only] \
-      [--oscar-admin-password-file FILE | --oscar-admin-password-hash 'PBKDF2WithHmacSHA1:...'] \
+      [--oscar-admin-password-file FILE | --oscar-admin-password-hash 'PBKDF2WithHmacSHA256:...'] \
       [--lanes-file /path/to/lanes.csv-or-config.json] \
       [--auto-init-oscar] \
       [--seed-dir /path/to/seed-folder] \
@@ -61,16 +61,26 @@ Safety guarantees:
 EOF
 }
 
+generate_random_usb_password() {
+    python3 -c '
+import secrets
+alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+groups = ["".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(4)]
+print("-".join(groups))
+'
+}
+
 hash_linux_password() {
     local plain=$1
     if command -v openssl >/dev/null 2>&1; then
         printf '%s' "$plain" | openssl passwd -6 -stdin | head -n 1
     else
-        python3 - "$plain" <<'PY'
+        # M-4: Pass plaintext strictly over stdin (never process argv).
+        printf '%s' "$plain" | python3 -c '
 import hashlib, secrets, sys
 
 B64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-pw = sys.argv[1].encode("utf-8")
+pw = sys.stdin.buffer.read()
 salt = "".join(B64[b & 0x3F] for b in secrets.token_bytes(16)).encode("ascii")
 
 alt = hashlib.sha512(pw + salt + pw).digest()
@@ -121,21 +131,25 @@ triples = [
     (0,0,cur[63],2)
 ]
 print("$6$" + salt.decode("ascii") + "$" + "".join(enc(*t) for t in triples))
-PY
+'
     fi
 }
 
 hash_oscar_pbkdf2_password() {
     local plain=$1
     ((${#plain} >= 14)) || fail "Initial OSCAR web administrator password must contain at least 14 characters."
-    python3 - "$plain" <<'PY'
+    # M-4 / M-8: Pass plaintext strictly via stdin (never argv) and hash with
+    # PBKDF2WithHmacSHA256 (310,000 iterations, 256-bit derived key) matching PasswordHasher.java & DEPLOYMENT.md.
+    printf '%s' "$plain" | python3 -c '
 import base64, hashlib, os, sys
 
-pw = sys.argv[1].encode("utf-8")
+pw = sys.stdin.buffer.read()
 salt = os.urandom(16)
-dk = hashlib.pbkdf2_hmac("sha1", pw, salt, 1 << 16, dklen=16)
-print(f"# PBKDF2_PREENCODED:PBKDF2WithHmacSHA1:16:{base64.b64encode(salt).decode('ascii')}:{base64.b64encode(dk).decode('ascii')}")
-PY
+dk = hashlib.pbkdf2_hmac("sha256", pw, salt, 310000, dklen=32)
+salt_b64 = base64.b64encode(salt).decode("ascii")
+dk_b64 = base64.b64encode(dk).decode("ascii")
+print(f"# PBKDF2_PREENCODED:PBKDF2WithHmacSHA256:310000:{salt_b64}:{dk_b64}")
+'
 }
 
 protected_disk_names() {
@@ -222,35 +236,70 @@ render_custom_user_data() {
     local -a ssh_keys=("$@")
 
     [[ -f $template_user_data ]] || fail "Missing autoinstall template: $template_user_data"
-    python3 - "$template_user_data" "$out_file" "$host_val" "$user_val" "$pass_hash" "$luks_pass" "$req_sudo_pw" "$ssh_keys_only_flag" "${ssh_keys[@]}" <<'PY'
-import json, pathlib, re, sys
+    # M-4: Pass password hash, LUKS passphrase, and SSH keys strictly via stdin NUL stream (never process argv).
+    local -a stream_args=(
+        "hostname" "$host_val"
+        "username" "$user_val"
+        "passHash" "$pass_hash"
+        "luksPass" "$luks_pass"
+        "reqSudoPw" "$req_sudo_pw"
+        "sshKeysOnly" "$ssh_keys_only_flag"
+    )
+    local item
+    for item in "${ssh_keys[@]+"${ssh_keys[@]}"}"; do
+        stream_args+=("sshKey" "$item")
+    done
+    printf '%s\0' "${stream_args[@]}" | python3 -c '
+import json, os, pathlib, re, secrets, sys
 
-tpl_path, out_path, hostname, username, pass_hash, luks_pass, req_sudo_pw, ssh_keys_only_flag = sys.argv[1:9]
-ssh_keys = [k.strip() for k in sys.argv[9:] if k.strip()]
+tpl_path, out_path = sys.argv[1], sys.argv[2]
+raw_parts = sys.stdin.buffer.read().split(b"\x00")
+if raw_parts and raw_parts[-1] == b"":
+    raw_parts.pop()
+kv = {}
+ssh_keys = []
+for i in range(0, len(raw_parts) - 1, 2):
+    k = raw_parts[i].decode("utf-8", "replace")
+    v = raw_parts[i + 1].decode("utf-8", "replace")
+    if k == "sshKey":
+        cleaned = v.strip()
+        if cleaned:
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+                raise SystemExit("Rejected SSH public key containing control characters")
+            ssh_keys.append(cleaned)
+    else:
+        kv[k] = v
+
+hostname = kv.get("hostname", "oscar-host")
+username = kv.get("username", "oscaradmin")
+pass_hash = kv.get("passHash", "")
+luks_pass = kv.get("luksPass", "")
+req_sudo_pw = kv.get("reqSudoPw", "false")
+ssh_keys_only_flag = kv.get("sshKeysOnly", "false")
 
 text = pathlib.Path(tpl_path).read_text(encoding="utf-8")
 
-text = re.sub(r'(^\s*hostname:\s*).*$', rf'\g<1>{hostname}', text, count=1, flags=re.M)
-text = re.sub(r'(^\s*username:\s*).*$', rf'\g<1>{username}', text, count=1, flags=re.M)
+text = re.sub(r"(^\s*hostname:\s*).*$", rf"\g<1>{hostname}", text, count=1, flags=re.M)
+text = re.sub(r"(^\s*username:\s*).*$", rf"\g<1>{username}", text, count=1, flags=re.M)
 if pass_hash:
-    text = re.sub(r'(^\s*password:\s*).*$', lambda m: f'{m.group(1)}"{pass_hash}"', text, count=1, flags=re.M)
+    text = re.sub(r"(^\s*password:\s*).*$", lambda m: f"{m.group(1)}{json.dumps(pass_hash)}", text, count=1, flags=re.M)
 
 if ssh_keys:
-    keys_yaml = "    authorized-keys:\n" + "".join(f'      - "{k}"\n' for k in ssh_keys)
-    text = re.sub(r'^\s*authorized-keys:\s*\[\]\s*$', keys_yaml.rstrip('\n'), text, count=1, flags=re.M)
+    keys_yaml = "    authorized-keys:\n" + "".join(f"      - {json.dumps(k)}\n" for k in ssh_keys)
+    text = re.sub(r"^\s*authorized-keys:\s*\[\]\s*$", lambda _m: keys_yaml.rstrip("\n"), text, count=1, flags=re.M)
 
 if ssh_keys_only_flag == "true":
-    text = re.sub(r'(^\s*allow-pw:\s*).*$', r'\g<1>false', text, count=1, flags=re.M)
+    text = re.sub(r"(^\s*allow-pw:\s*).*$", r"\g<1>false", text, count=1, flags=re.M)
     text = text.replace(
-        'PermitRootLogin no\\nX11Forwarding no\\nMaxAuthTries 4\\n',
-        'PermitRootLogin no\\nPasswordAuthentication no\\nKbdInteractiveAuthentication no\\nX11Forwarding no\\nMaxAuthTries 4\\n',
+        "PermitRootLogin no\\nX11Forwarding no\\nMaxAuthTries 4\\n",
+        "PermitRootLogin no\\nPasswordAuthentication no\\nKbdInteractiveAuthentication no\\nX11Forwarding no\\nMaxAuthTries 4\\n",
     )
 
 if luks_pass:
     luks_json = json.dumps(luks_pass)
     text = text.replace(
-        '"sizing-policy": "all",\n          "match": {"path": target_disk},',
-        f'"sizing-policy": "all",\n          "password": {luks_json},\n          "match": {{"path": target_disk}},',
+        "\"sizing-policy\": \"all\",\n          \"match\": {\"path\": target_disk},",
+        f"\"sizing-policy\": \"all\",\n          \"password\": {luks_json},\n          \"match\": {{\"path\": target_disk}},",
     )
     text = text.replace(
         "    layout:\n      name: lvm\n      sizing-policy: all",
@@ -258,7 +307,7 @@ if luks_pass:
     )
 
 if req_sudo_pw == "true":
-    text = re.sub(r'^\s*-\s*curtin in-target --target=/target -- sh -c \'echo "oscaradmin ALL=\(ALL\) NOPASSWD:ALL".*$\n?', '', text, count=1, flags=re.M)
+    text = re.sub(r"^\s*-\s*curtin in-target --target=/target -- sh -c \x27echo \"oscaradmin ALL=\(ALL\) NOPASSWD:ALL\".*$\n?", "", text, count=1, flags=re.M)
 elif username != "oscaradmin":
     text = text.replace("oscaradmin ALL=(ALL) NOPASSWD:ALL", f"{username} ALL=(ALL) NOPASSWD:ALL")
     text = text.replace("90-oscaradmin", f"90-{username}")
@@ -266,8 +315,30 @@ elif username != "oscaradmin":
 if username != "oscaradmin":
     text = text.replace("chown -R oscaradmin:oscaradmin /srv/oscar", f"chown -R {username}:{username} /srv/oscar")
 
-pathlib.Path(out_path).write_text(text, encoding="utf-8", newline="\n")
-PY
+out_p = pathlib.Path(out_path)
+out_dir = out_p.parent
+out_dir.mkdir(parents=True, exist_ok=True)
+dfd = os.open(str(out_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+tmp_name = f".user-data-{secrets.token_hex(12)}.tmp"
+fd = -1
+try:
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+    os.write(fd, text.replace("\r\n", "\n").encode("utf-8"))
+    os.fsync(fd)
+    os.fchmod(fd, 0o600)
+    os.close(fd)
+    fd = -1
+    os.replace(tmp_name, out_p.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+except Exception:
+    if fd != -1:
+        try: os.close(fd)
+        except OSError: pass
+    try: os.unlink(tmp_name, dir_fd=dfd)
+    except OSError: pass
+    raise
+finally:
+    os.close(dfd)
+' "$template_user_data" "$out_file"
 }
 
 resolve_default_one_sheet_pdf_path() {
@@ -483,8 +554,8 @@ elif linux_pw_hashed_only:
     linux_pw_display = "[Pre-hashed SHA-512 supplied; plaintext unavailable]"
     linux_pw_mono = False
 else:
-    linux_pw_display = f"OscarChangeMe!24  (TEMPLATE DEFAULT -- run: passwd {username})"
-    linux_pw_mono = True
+    linux_pw_display = "[Not provided; random per-USB password generated at USB write]"
+    linux_pw_mono = False
 
 if oscar_web_pw_plain:
     oscar_web_display = f"User: admin   |   Pass: {oscar_web_pw_plain}"
@@ -771,17 +842,44 @@ for off in offsets[1:]:
     out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
 out.extend(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
 
-pdf_out.write_bytes(bytes(out))
-os.chmod(pdf_out, 0o600)
+# M-4: Write PDF via O_NOFOLLOW | O_CREAT | O_EXCL + fchmod/fchown + atomic replace
+# so running under sudo can never follow a symlink planted on the user's Desktop.
+import pwd, secrets as _secrets
+pdf_parent = pdf_out.parent
+pdf_parent.mkdir(parents=True, exist_ok=True)
+dfd = os.open(str(pdf_parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+tmp_pdf = f".oscar-onesheet-{_secrets.token_hex(12)}.tmp"
+fd = -1
+try:
+    fd = os.open(tmp_pdf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+    os.write(fd, bytes(out))
+    os.fsync(fd)
+    os.fchmod(fd, 0o600)
+    sudo_user = os.environ.get("SUDO_USER", "")
+    if os.geteuid() == 0 and sudo_user and sudo_user != "root":
+        try:
+            pw_ent = pwd.getpwnam(sudo_user)
+            os.fchown(fd, pw_ent.pw_uid, pw_ent.pw_gid)
+        except KeyError:
+            pass
+    os.close(fd)
+    fd = -1
+    os.replace(tmp_pdf, pdf_out.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+except Exception:
+    if fd != -1:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        os.unlink(tmp_pdf, dir_fd=dfd)
+    except OSError:
+        pass
+    raise
+finally:
+    os.close(dfd)
 PY
     )
-
-    if [[ -n ${SUDO_USER:-} && ${SUDO_USER} != root ]]; then
-        local sudo_group
-        sudo_group=$(id -gn "$SUDO_USER" 2>/dev/null || printf '%s' "$SUDO_USER")
-        chown "${SUDO_USER}:${sudo_group}" "$pdf_path" 2>/dev/null || true
-    fi
-    chmod 0600 "$pdf_path" 2>/dev/null || true
 }
 
 emit_one_sheet_pdf_from_state() {
@@ -943,7 +1041,7 @@ if [[ -n $oscar_admin_pw_file ]]; then
     [[ -n $opw_from_file ]] || fail "OSCAR admin password file is empty: $oscar_admin_pw_file"
     if [[ $opw_from_file == '# PBKDF2_PREENCODED:'* ]]; then
         oscar_admin_pw_hash=$opw_from_file
-    elif [[ $opw_from_file == PBKDF2WithHmacSHA1:* ]]; then
+    elif [[ $opw_from_file == PBKDF2WithHmacSHA256:* || $opw_from_file == PBKDF2WithHmacSHA1:* ]]; then
         oscar_admin_pw_hash="# PBKDF2_PREENCODED:$opw_from_file"
     else
         oscar_admin_pw_hash=$(hash_oscar_pbkdf2_password "$opw_from_file")
@@ -953,13 +1051,14 @@ if [[ -n $oscar_admin_pw_file ]]; then
     fi
     unset opw_from_file
 elif [[ -n $oscar_admin_pw_plain ]]; then
+    warn "--oscar-admin-password exposes plaintext on process argv; prefer --oscar-admin-password-file."
     oscar_admin_pw_hash=$(hash_oscar_pbkdf2_password "$oscar_admin_pw_plain")
     if ! $no_one_sheet_pdf; then
         oscar_web_pw_for_sheet=$oscar_admin_pw_plain
     fi
     unset oscar_admin_pw_plain
 elif [[ -n $oscar_admin_pw_hash && $oscar_admin_pw_hash != '# PBKDF2_PREENCODED:'* ]]; then
-    [[ $oscar_admin_pw_hash == PBKDF2WithHmacSHA1:* ]] || fail "--oscar-admin-password-hash must start with PBKDF2WithHmacSHA1: or '# PBKDF2_PREENCODED:'."
+    [[ $oscar_admin_pw_hash == PBKDF2WithHmacSHA256:* || $oscar_admin_pw_hash == PBKDF2WithHmacSHA1:* ]] || fail "--oscar-admin-password-hash must start with PBKDF2WithHmacSHA256:, PBKDF2WithHmacSHA1:, or '# PBKDF2_PREENCODED:'."
     oscar_admin_pw_hash="# PBKDF2_PREENCODED:$oscar_admin_pw_hash"
 fi
 
@@ -1004,6 +1103,11 @@ if [[ -n $render_user_data_only ]]; then
     done
     if $ssh_keys_only && ((${#render_keys[@]} == 0)); then
         fail "--ssh-keys-only requires at least one --ssh-key-file so you cannot lock yourself out of SSH."
+    fi
+    if [[ -z $password_hash ]]; then
+        gen_render_pw=$(generate_random_usb_password)
+        password_hash=$(hash_linux_password "$gen_render_pw")
+        unset gen_render_pw
     fi
     render_custom_user_data "$render_user_data_only" "$hostname_val" "$username_val" "$password_hash" "$luks_passphrase" "$require_sudo_password" "$ssh_keys_only" "${render_keys[@]}"
     exit 0
@@ -1477,7 +1581,15 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 if [[ -z $password_hash ]]; then
-    warn "No custom Linux password was set for '$username_val'; the template bootstrap password remains active until changed via 'passwd $username_val'!"
+    gen_linux_pw=$(generate_random_usb_password)
+    password_hash=$(hash_linux_password "$gen_linux_pw")
+    if ! $no_one_sheet_pdf; then
+        linux_pw_for_sheet=$gen_linux_pw
+        info "No custom Linux password was supplied for '$username_val'; generated a unique random per-USB password (recorded on the local 0600 Technician One-Sheet PDF)."
+    else
+        warn "No custom Linux password was supplied for '$username_val' and --no-one-sheet-pdf was set; generated a unique random per-USB password (never uses the public template default). Supply --password-file or enable the One-Sheet PDF to record it."
+    fi
+    unset gen_linux_pw
 fi
 if $ssh_keys_only && ((${#ssh_keys[@]} == 0)); then
     fail "--ssh-keys-only requires at least one SSH public key (--ssh-key-file or ~/.ssh/*.pub)."

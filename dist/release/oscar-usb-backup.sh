@@ -688,10 +688,10 @@ cmd_sync() {
         sync_mode=incremental
         local pg_interval_min
         pg_interval_min=$(adaptive_pg_basebackup_interval_minutes "$pg_db_bytes")
-        if ((pg_interval_min > 0)) && [[ -f "$mount_path/OSCAR-Backup/LATEST" ]]; then
+        if ((pg_interval_min > 0)) && [[ -f "$mount_path/OSCAR-Backup/LATEST" && ! -L "$mount_path/OSCAR-Backup/LATEST" ]]; then
             local prev_snap prev_pg_rel prev_pg_file prev_pg_sha prev_mtime now_epoch
             prev_snap=$(awk -F= '$1 == "snapshot_id" { print $2; exit }' "$mount_path/OSCAR-Backup/LATEST" | tr -d '\r[:space:]')
-            if [[ -n $prev_snap && -f "$mount_path/OSCAR-Backup/snapshots/$prev_snap/pack-index.txt" ]]; then
+            if valid_snapshot_id "$prev_snap" && [[ -f "$mount_path/OSCAR-Backup/snapshots/$prev_snap/pack-index.txt" && ! -L "$mount_path/OSCAR-Backup/snapshots/$prev_snap/pack-index.txt" ]]; then
                 prev_pg_rel=$(awk '$2 ~ /^packs\/postgres\/pg-.*\.tar$/ { print $2; exit }' "$mount_path/OSCAR-Backup/snapshots/$prev_snap/pack-index.txt")
                 prev_pg_file="$mount_path/OSCAR-Backup/$prev_pg_rel"
                 if [[ -n $prev_pg_rel && -f $prev_pg_file && -f "$prev_pg_file.sha256" ]]; then
@@ -924,21 +924,25 @@ cmd_status() {
         free_human=$(df -h "$mount_path" | awk 'NR==2 {print $4}')
         used_human=$(du -sh "$mount_path/OSCAR-Backup" 2>/dev/null | awk '{print $1}' || echo unknown)
         printf 'Drive State:           ATTACHED (%s used by OSCAR-Backup, %s free on drive)\n' "$used_human" "$free_human"
-        if [[ -f "$mount_path/OSCAR-Backup/LATEST" ]]; then
+        if [[ -f "$mount_path/OSCAR-Backup/LATEST" && ! -L "$mount_path/OSCAR-Backup/LATEST" ]]; then
             local snap_id snap_dir
             snap_id=$(awk -F= '$1 == "snapshot_id" { print $2; exit }' "$mount_path/OSCAR-Backup/LATEST" | tr -d '\r')
-            snap_dir="$mount_path/OSCAR-Backup/snapshots/$snap_id"
-            printf 'Latest Verified Point: %s\n' "$snap_id"
-            if [[ -f "$snap_dir/epoch.json" ]]; then
-                awk -F'"' '
-                    /"createdAt"/ { printf "Snapshot UTC Time:     %s\n", $4 }
-                    /"postgresLsn"/ { printf "PostgreSQL LSN:        %s\n", $4 }
-                ' "$snap_dir/epoch.json"
-                awk -F': ' '
-                    /"archivePackCount"/ { gsub(/[, ]/, "", $2); printf "Sealed Archive Packs:  %s\n", $2 }
-                    /"statePackCount"/   { gsub(/[, ]/, "", $2); printf "State Media/CSV Packs: %s\n", $2 }
-                    /"immutableStateFileCount"/ { gsub(/[, }]/, "", $2); printf "Tracked Media/CSV Files: %s\n", $2 }
-                ' "$snap_dir/epoch.json"
+            if valid_snapshot_id "$snap_id"; then
+                snap_dir="$mount_path/OSCAR-Backup/snapshots/$snap_id"
+                printf 'Latest Verified Point: %s\n' "$snap_id"
+                if [[ -f "$snap_dir/epoch.json" && ! -L "$snap_dir/epoch.json" ]]; then
+                    awk -F'"' '
+                        /"createdAt"/ { printf "Snapshot UTC Time:     %s\n", $4 }
+                        /"postgresLsn"/ { printf "PostgreSQL LSN:        %s\n", $4 }
+                    ' "$snap_dir/epoch.json"
+                    awk -F': ' '
+                        /"archivePackCount"/ { gsub(/[, ]/, "", $2); printf "Sealed Archive Packs:  %s\n", $2 }
+                        /"statePackCount"/   { gsub(/[, ]/, "", $2); printf "State Media/CSV Packs: %s\n", $2 }
+                        /"immutableStateFileCount"/ { gsub(/[, }]/, "", $2); printf "Tracked Media/CSV Files: %s\n", $2 }
+                    ' "$snap_dir/epoch.json"
+                fi
+            else
+                printf 'Latest Verified Point: (rejected invalid snapshot_id in LATEST)\n'
             fi
         else
             printf 'Latest Verified Point: NONE (run `sudo bash oscar.sh usb-backup sync`)\n'
@@ -1034,7 +1038,9 @@ cmd_restore() {
     cmd_verify --from "$from_path" --backup-key "$key_path" --deep
 
     local snap_id
+    [[ -f "$from_path/OSCAR-Backup/LATEST" && ! -L "$from_path/OSCAR-Backup/LATEST" ]] || fail 'Missing or unsafe LATEST file on USB backup drive.'
     snap_id=$(awk -F= '$1 == "snapshot_id" { print $2; exit }' "$from_path/OSCAR-Backup/LATEST" | tr -d '\r')
+    valid_snapshot_id "$snap_id" || fail "Invalid snapshot_id in LATEST: $snap_id"
     local snap_dir="$from_path/OSCAR-Backup/snapshots/$snap_id"
 
     RESTORE_CREDS_STAGE=$(mktemp -d "${TMPDIR:-/tmp}/oscar-usb-creds.XXXXXX")
@@ -1347,40 +1353,370 @@ collect_candidate_drives_json() {
     printf '%s' "$out"
 }
 
+usb_bridge_helper() {
+    local op=$1
+    shift
+    python3 -c '
+import errno
+import json
+import os
+import secrets
+import stat
+import sys
+import time
+
+op = sys.argv[1]
+CONTAINER_UID = 10001
+CONTAINER_GID = 10001
+MAX_JSON_BYTES = 262144
+
+
+def split_anchor(path_str: str):
+    norm = os.path.normpath(os.path.abspath(path_str))
+    marker = "/_data/"
+    idx = norm.find(marker)
+    if idx != -1:
+        anchor = norm[: idx + len("/_data")]
+        rel = norm[idx + len(marker) :]
+        parts = [p for p in rel.split("/") if p]
+        return anchor, parts
+    parent = os.path.dirname(norm)
+    base = os.path.basename(norm)
+    return parent, ([base] if base else [])
+
+
+def open_safe_dir(path_str: str, create: bool = False, mode: int = 0o700) -> int:
+    anchor, parts = split_anchor(path_str)
+    if not os.path.isdir(anchor):
+        if create:
+            os.makedirs(anchor, mode=0o755, exist_ok=True)
+        else:
+            raise FileNotFoundError(anchor)
+    cur_fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts:
+            if part in ("", ".", "..") or "/" in part:
+                raise ValueError(f"Unsafe directory segment: {part}")
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                os.fchmod(next_fd, mode)
+                if os.geteuid() == 0:
+                    os.fchown(next_fd, CONTAINER_UID, CONTAINER_GID)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def assert_leaf(name: str):
+    if not name or "/" in name or "\\" in name or name in (".", "..") or "\x00" in name:
+        raise ValueError(f"Unsafe filename: {name}")
+
+
+if op == "ensure-dir":
+    for target in sys.argv[2:]:
+        dfd = open_safe_dir(target, create=True, mode=0o700)
+        os.close(dfd)
+
+elif op == "write-file":
+    ctrl_dir, filename = sys.argv[2], sys.argv[3]
+    mode = int(sys.argv[4], 8) if len(sys.argv) > 4 else 0o600
+    assert_leaf(filename)
+    payload = sys.stdin.buffer.read()
+    dfd = open_safe_dir(ctrl_dir, create=True, mode=0o700)
+    tmp_name = f".host-tmp-{secrets.token_hex(16)}"
+    fd = -1
+    try:
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        os.write(fd, payload)
+        os.fsync(fd)
+        os.fchmod(fd, mode)
+        if os.geteuid() == 0:
+            os.fchown(fd, CONTAINER_UID, CONTAINER_GID)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, filename, src_dir_fd=dfd, dst_dir_fd=dfd)
+    except Exception:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name, dir_fd=dfd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(dfd)
+
+elif op == "read-file":
+    ctrl_dir, filename = sys.argv[2], sys.argv[3]
+    assert_leaf(filename)
+    try:
+        dfd = open_safe_dir(ctrl_dir, create=False)
+    except FileNotFoundError:
+        sys.exit(2)
+    try:
+        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_JSON_BYTES:
+                sys.exit(3)
+            data = os.read(fd, MAX_JSON_BYTES + 1)
+            if len(data) > MAX_JSON_BYTES:
+                sys.exit(3)
+            sys.stdout.buffer.write(data)
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        sys.exit(2)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            sys.exit(3)
+        raise
+    finally:
+        os.close(dfd)
+
+elif op == "has-request":
+    ctrl_dir = sys.argv[2]
+    try:
+        dfd = open_safe_dir(ctrl_dir, create=False)
+    except FileNotFoundError:
+        sys.exit(1)
+    try:
+        st = os.lstat("request.json", dir_fd=dfd)
+        sys.exit(0 if stat.S_ISREG(st.st_mode) else 1)
+    except FileNotFoundError:
+        sys.exit(1)
+    finally:
+        os.close(dfd)
+
+elif op == "pop-request":
+    ctrl_dir, filename = sys.argv[2], sys.argv[3]
+    assert_leaf(filename)
+    try:
+        dfd = open_safe_dir(ctrl_dir, create=False)
+    except FileNotFoundError:
+        sys.exit(2)
+    claimed = f".claimed-{secrets.token_hex(12)}"
+    try:
+        try:
+            os.rename(filename, claimed, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except FileNotFoundError:
+            sys.exit(2)
+        try:
+            fd = os.open(claimed, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_JSON_BYTES:
+                    sys.exit(3)
+                data = os.read(fd, MAX_JSON_BYTES + 1)
+                if len(data) > MAX_JSON_BYTES:
+                    sys.exit(3)
+                sys.stdout.buffer.write(data)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                sys.exit(3)
+            raise
+        finally:
+            try:
+                os.unlink(claimed, dir_fd=dfd)
+            except OSError:
+                pass
+    finally:
+        os.close(dfd)
+
+elif op == "pop-export-key":
+    ctrl_dir = sys.argv[2]
+    try:
+        dfd = open_safe_dir(ctrl_dir, create=False)
+    except FileNotFoundError:
+        sys.exit(2)
+    try:
+        fd = os.open("request.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_JSON_BYTES:
+                sys.exit(2)
+            raw = os.read(fd, MAX_JSON_BYTES + 1)
+        finally:
+            os.close(fd)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or data.get("action") != "export-backup-key":
+            sys.exit(2)
+        claimed = f".claimed-{secrets.token_hex(12)}"
+        try:
+            os.rename("request.json", claimed, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except FileNotFoundError:
+            sys.exit(2)
+        try:
+            fd2 = os.open(claimed, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            try:
+                st2 = os.fstat(fd2)
+                if not stat.S_ISREG(st2.st_mode) or st2.st_size > MAX_JSON_BYTES:
+                    sys.exit(3)
+                raw2 = os.read(fd2, MAX_JSON_BYTES + 1)
+                sys.stdout.buffer.write(raw2)
+            finally:
+                os.close(fd2)
+        finally:
+            try:
+                os.unlink(claimed, dir_fd=dfd)
+            except OSError:
+                pass
+    except (FileNotFoundError, ValueError, UnicodeDecodeError):
+        sys.exit(2)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            sys.exit(3)
+        raise
+    finally:
+        os.close(dfd)
+
+elif op == "sweep-escrow":
+    ctrl_dir = sys.argv[2]
+    max_age = int(sys.argv[3]) if len(sys.argv) > 3 else 60
+    try:
+        dfd = open_safe_dir(ctrl_dir, create=False)
+    except FileNotFoundError:
+        sys.exit(0)
+    now = time.time()
+    try:
+        for name in os.listdir(dfd):
+            if not (name.startswith("escrow-") and name.endswith(".key")):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=dfd)
+                if stat.S_ISREG(st.st_mode) and (now - st.st_mtime) > max_age:
+                    os.unlink(name, dir_fd=dfd)
+            except OSError:
+                pass
+    finally:
+        os.close(dfd)
+else:
+    raise ValueError(f"Unknown usb bridge helper op: {op}")
+' "$op" "$@"
+}
+
+valid_snapshot_id() {
+    local id=${1:-}
+    [[ $id =~ ^[A-Za-z0-9._-]{1,128}$ && $id != .* && $id != *..* ]]
+}
+
+key_export_marker_file() {
+    if [[ -n ${OSCAR_USB_KEY_EXPORT_MARKER:-} ]]; then
+        printf '%s' "$OSCAR_USB_KEY_EXPORT_MARKER"
+    elif [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+        printf '/run/oscar-usb-key-export.allow'
+    else
+        printf '%s/oscar-usb-key-export-%s.allow' "${TMPDIR:-/tmp}" "${EUID:-$(id -u)}"
+    fi
+}
+
+is_bridge_key_export_authorized() {
+    local env_opt=${OSCAR_ALLOW_BRIDGE_KEY_EXPORT:-}
+    [[ -n $env_opt ]] || env_opt=$(env_value OSCAR_ALLOW_BRIDGE_KEY_EXPORT 'false')
+    case "${env_opt,,}" in
+        1|true|yes) return 0 ;;
+    esac
+
+    local marker
+    marker=$(key_export_marker_file)
+    [[ -f $marker && ! -L $marker ]] || return 1
+    if [[ ${EUID:-$(id -u)} -eq 0 && ${OSCAR_USB_BACKUP_ALLOW_NONROOT:-0} != 1 ]]; then
+        local owner perm
+        owner=$(stat -c '%u' "$marker" 2>/dev/null || printf 'invalid')
+        perm=$(stat -c '%a' "$marker" 2>/dev/null || printf '777')
+        [[ $owner == "0" ]] || return 1
+        (( (8#$perm & 8#077) == 0 )) || return 1
+    fi
+    local exp_epoch now_epoch
+    exp_epoch=$(head -n 1 "$marker" 2>/dev/null | tr -d '[:space:]')
+    [[ $exp_epoch =~ ^[0-9]+$ ]] || { rm -f -- "$marker" 2>/dev/null || true; return 1; }
+    now_epoch=$(date +%s)
+    if (( now_epoch <= exp_epoch )); then
+        return 0
+    fi
+    rm -f -- "$marker" 2>/dev/null || true
+    return 1
+}
+
+cmd_authorize_key_export() {
+    require_root
+    local ttl_sec=300
+    while (($#)); do
+        case $1 in
+            --ttl-seconds) ttl_sec=${2:?missing --ttl-seconds}; shift 2 ;;
+            --revoke)
+                rm -f -- "$(key_export_marker_file)"
+                printf 'Revoked temporary host bridge backup-key export authorization.\n'
+                return 0
+                ;;
+            *) fail "Unknown authorize-key-export option: $1" ;;
+        esac
+    done
+    [[ $ttl_sec =~ ^[0-9]+$ ]] && ((ttl_sec >= 30 && ttl_sec <= 900)) || \
+        fail '--ttl-seconds must be between 30 and 900.'
+    local marker marker_dir exp_epoch tmp_m
+    marker=$(key_export_marker_file)
+    marker_dir=$(dirname -- "$marker")
+    install -d -m 0700 "$marker_dir"
+    exp_epoch=$(( $(date +%s) + ttl_sec ))
+    tmp_m=$(mktemp "$marker_dir/.key-export-allow.XXXXXX")
+    chmod 0600 "$tmp_m"
+    printf '%s\n' "$exp_epoch" >"$tmp_m"
+    mv -f -- "$tmp_m" "$marker"
+    printf 'Authorized host bridge backup-key export for %s seconds (until epoch %s).\n' "$ttl_sec" "$exp_epoch"
+}
+
 write_agent_status_json() {
     local override_job_json=${1:-}
     local ctrl_dir
     ctrl_dir=$(resolve_control_dir) || return 0
-    install -d -m 0770 "$ctrl_dir" 2>/dev/null || mkdir -p "$ctrl_dir"
-    chown 10001:10001 "$ctrl_dir" 2>/dev/null || true
+    usb_bridge_helper ensure-dir "$ctrl_dir"
 
-    local status_file="$ctrl_dir/status.json"
     local last_snap_cache
     last_snap_cache="$(dirname "$config_file")/usb-backup-last-snapshot.json"
 
     local prev_job_json='null'
     if [[ -n $override_job_json ]]; then
         prev_job_json=$override_job_json
-    elif [[ -f $status_file ]] && command -v python3 >/dev/null 2>&1; then
-        prev_job_json=$(python3 - "$status_file" <<'PY' 2>/dev/null || echo 'null'
+    elif command -v python3 >/dev/null 2>&1; then
+        local existing_status=""
+        existing_status=$(usb_bridge_helper read-file "$ctrl_dir" status.json 2>/dev/null || true)
+        if [[ -n $existing_status ]]; then
+            prev_job_json=$(printf '%s' "$existing_status" | python3 -c '
 import json, sys
 try:
-    with open(sys.argv[1], 'r', encoding='utf-8') as fh:
-        d = json.load(fh)
-    aj = d.get('activeJob')
-    print(json.dumps(aj) if isinstance(aj, dict) else 'null')
+    d = json.load(sys.stdin)
+    aj = d.get("activeJob")
+    print(json.dumps(aj) if isinstance(aj, dict) else "null")
 except Exception:
-    print('null')
-PY
-)
+    print("null")
+' 2>/dev/null || echo 'null')
+        fi
     fi
 
     local configured=false mode='unconfigured' interval=15 mount_path='' fs_type='ntfs' fs_uuid=''
-    local timer_active=false drive_state='UNCONFIGURED' backup_key_present=false
+    local timer_active=false drive_state='UNCONFIGURED' backup_key_present=false key_export_authorized=false
     local total_bytes=0 used_bytes=0 free_bytes=0
     local latest_snap_json='null'
 
     [[ -f "$script_dir/secrets/backup-key.txt" ]] && backup_key_present=true
+    is_bridge_key_export_authorized && key_export_authorized=true
 
     if [[ -f $config_file ]]; then
         configured=true
@@ -1408,14 +1744,16 @@ PY
             if [[ $fs_type == directory && -d "$mount_path/OSCAR-Backup" ]]; then
                 used_bytes=$(find "$mount_path/OSCAR-Backup" -type f -printf '%s\n' 2>/dev/null | awk '{s+=$1} END {printf "%.0f", s+0}')
             fi
-            if [[ -f "$mount_path/OSCAR-Backup/LATEST" ]]; then
+            if [[ -f "$mount_path/OSCAR-Backup/LATEST" && ! -L "$mount_path/OSCAR-Backup/LATEST" ]]; then
                 local snap_id snap_epoch
                 snap_id=$(awk -F= '$1 == "snapshot_id" { print $2; exit }' "$mount_path/OSCAR-Backup/LATEST" | tr -d '\r')
-                snap_epoch="$mount_path/OSCAR-Backup/snapshots/$snap_id/epoch.json"
-                if [[ -f $snap_epoch ]]; then
-                    latest_snap_json=$(tr '\n\r' ' ' <"$snap_epoch" | sed 's/  */ /g')
-                    install -d -m 0700 "$(dirname "$last_snap_cache")" 2>/dev/null || true
-                    printf '%s\n' "$latest_snap_json" >"$last_snap_cache" 2>/dev/null || true
+                if valid_snapshot_id "$snap_id"; then
+                    snap_epoch="$mount_path/OSCAR-Backup/snapshots/$snap_id/epoch.json"
+                    if [[ -f $snap_epoch && ! -L $snap_epoch ]]; then
+                        latest_snap_json=$(tr '\n\r' ' ' <"$snap_epoch" | sed 's/  */ /g')
+                        install -d -m 0700 "$(dirname "$last_snap_cache")" 2>/dev/null || true
+                        printf '%s\n' "$latest_snap_json" >"$last_snap_cache" 2>/dev/null || true
+                    fi
                 fi
             fi
         else
@@ -1438,12 +1776,11 @@ PY
         fi
     fi
 
-    local candidates_json now_iso tmp_status
+    local candidates_json now_iso
     candidates_json=$(collect_candidate_drives_json "$fs_uuid")
     now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    tmp_status="$ctrl_dir/.status.$$.$RANDOM.tmp"
 
-    cat >"$tmp_status" <<EOF
+    cat <<EOF | usb_bridge_helper write-file "$ctrl_dir" status.json 0600
 {
   "agentActive": true,
   "hostPlatform": "linux",
@@ -1457,6 +1794,7 @@ PY
   "timerActive": $timer_active,
   "driveState": "$drive_state",
   "backupKeyPresent": $backup_key_present,
+  "bridgeKeyExportAuthorized": $key_export_authorized,
   "driveTotalBytes": $total_bytes,
   "driveFreeBytes": $free_bytes,
   "backupUsedBytes": $used_bytes,
@@ -1465,28 +1803,32 @@ PY
   "activeJob": $prev_job_json
 }
 EOF
-    chmod 0660 "$tmp_status" 2>/dev/null || true
-    chown 10001:10001 "$tmp_status" 2>/dev/null || true
-    mv -f -- "$tmp_status" "$status_file"
 }
 
 handle_export_key_if_present() {
-    local ctrl_dir=$1 req_file="$1/request.json"
-    [[ -f $req_file ]] || return 1
-    local act req_id
-    act=$(json_req_field "$req_file" action)
-    [[ $act == export-backup-key ]] || return 1
-    req_id=$(json_req_field "$req_file" requestId)
-    rm -f -- "$req_file"
+    local ctrl_dir=$1
+    local raw="" pop_rc=0
+    raw=$(usb_bridge_helper pop-export-key "$ctrl_dir" 2>/dev/null) || pop_rc=$?
+    ((pop_rc == 0)) || return 1
+
+    local req_id req_by
+    req_id=$(printf '%s' "$raw" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(str(d.get("requestId","")))' 2>/dev/null || true)
+    req_by=$(printf '%s' "$raw" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(str(d.get("requestedBy","")))' 2>/dev/null || true)
     [[ $req_id =~ ^[A-Za-z0-9-]{8,64}$ ]] || return 0
-    local key_path tmp_escrow final_escrow
+
+    if ! is_bridge_key_export_authorized; then
+        local now_iso deny_job
+        now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        deny_job=$(printf '{"requestId":"%s","action":"export-backup-key","state":"FAILED","startedAt":"%s","finishedAt":"%s","requestedBy":"%s","message":"Bridge backup-key export is disabled by default for host secret isolation. Authorize a temporary 5-minute window on the host with sudo bash oscar.sh usb-backup authorize-key-export (or set OSCAR_ALLOW_BRIDGE_KEY_EXPORT=true), or copy secrets/backup-key.txt directly on the host."}' \
+            "$(json_escape "$req_id")" "$now_iso" "$now_iso" "$(json_escape "$req_by")")
+        write_agent_status_json "$deny_job" >/dev/null 2>&1 || true
+        return 0
+    fi
+
+    local key_path
     key_path=$(ensure_backup_key)
-    tmp_escrow="$ctrl_dir/.escrow-${req_id}.tmp"
-    final_escrow="$ctrl_dir/escrow-${req_id}.key"
-    cp -f -- "$key_path" "$tmp_escrow"
-    chmod 0660 "$tmp_escrow" 2>/dev/null || true
-    chown 10001:10001 "$tmp_escrow" 2>/dev/null || true
-    mv -f -- "$tmp_escrow" "$final_escrow"
+    [[ -f $key_path && ! -L $key_path ]] || return 0
+    usb_bridge_helper write-file "$ctrl_dir" "escrow-${req_id}.key" 0600 <"$key_path"
     write_agent_status_json >/dev/null 2>&1 || true
     return 0
 }
@@ -1503,11 +1845,10 @@ cmd_agent_tick() {
 
     local ctrl_dir
     ctrl_dir=$(resolve_control_dir) || return 0
-    install -d -m 0770 "$ctrl_dir" 2>/dev/null || mkdir -p "$ctrl_dir"
-    chown 10001:10001 "$ctrl_dir" 2>/dev/null || true
+    usb_bridge_helper ensure-dir "$ctrl_dir"
 
-    # Sweep any stale one-time escrow files older than 60 seconds
-    find "$ctrl_dir" -maxdepth 1 -type f -name 'escrow-*.key' -mmin +1 -delete 2>/dev/null || true
+    # Sweep any stale one-time escrow files older than 60 seconds without following symlinks
+    usb_bridge_helper sweep-escrow "$ctrl_dir" 60 2>/dev/null || true
 
     # Fast-path one-time backup-key export even if a background sync is running
     if handle_export_key_if_present "$ctrl_dir"; then
@@ -1517,18 +1858,30 @@ cmd_agent_tick() {
     local lock_root=${OSCAR_STORAGE_LOCK_DIR:-/run/lock/oscar-storage}
     install -d -m 0700 "$lock_root"
     exec 8>"$lock_root/oscar-usb-agent.lock"
-    if [[ -f "$ctrl_dir/request.json" ]]; then
+    if usb_bridge_helper has-request "$ctrl_dir" 2>/dev/null; then
         flock -w 10 8 || return 0
     else
         flock -n 8 || return 0
     fi
 
-    while [[ -f "$ctrl_dir/request.json" ]]; do
+    while usb_bridge_helper has-request "$ctrl_dir" 2>/dev/null; do
         if handle_export_key_if_present "$ctrl_dir"; then
             continue
         fi
-        local proc_file="$ctrl_dir/.processing.$$.json"
-        mv -f -- "$ctrl_dir/request.json" "$proc_file" 2>/dev/null || break
+        local proc_file raw_req="" pop_rc=0
+        raw_req=$(usb_bridge_helper pop-request "$ctrl_dir" request.json 2>/dev/null) || pop_rc=$?
+        if ((pop_rc == 2)); then
+            break
+        elif ((pop_rc != 0)); then
+            local err_ts err_job
+            err_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            err_job=$(printf '{"requestId":"","action":"agent-tick","state":"FAILED","startedAt":"%s","finishedAt":"%s","requestedBy":"","message":"Rejected unsafe or symlinked USB backup request."}' "$err_ts" "$err_ts")
+            write_agent_status_json "$err_job"
+            break
+        fi
+        proc_file=$(mktemp "$lock_root/usb-req.XXXXXX")
+        chmod 0600 "$proc_file"
+        printf '%s' "$raw_req" >"$proc_file"
 
         local req_id req_by act started_at
         req_id=$(json_req_field "$proc_file" requestId)
@@ -1560,7 +1913,9 @@ cmd_agent_tick() {
             "$(json_escape "$req_id")" "$(json_escape "$act")" "$started_at" "$(json_escape "$req_by")" "$(json_escape "$running_msg")")
         write_agent_status_json "$run_job"
 
-        local out_log="$ctrl_dir/.job-out.$$.log"
+        local out_log
+        out_log=$(mktemp "$lock_root/usb-job-out.XXXXXX")
+        chmod 0600 "$out_log"
         local rc=0
         (
             set -Eeuo pipefail
@@ -1668,8 +2023,7 @@ cmd_install_agent() {
         printf 'Skipping USB backup host agent registration (Docker volume %s is not initialized yet).\n' "$state_volume"
         return 0
     }
-    install -d -m 0770 "$ctrl_dir"
-    chown 10001:10001 "$ctrl_dir" 2>/dev/null || true
+    usb_bridge_helper ensure-dir "$ctrl_dir"
     disable_usb_autosuspend
 
     if [[ $skip_systemd != 1 ]] && command -v systemctl >/dev/null 2>&1; then
@@ -1765,6 +2119,7 @@ Usage:
   sudo bash oscar.sh usb-backup status
   sudo bash oscar.sh usb-backup verify [--from PATH] [--backup-key FILE] [--deep]
   sudo bash oscar.sh usb-backup restore [--from PATH] [--backup-key FILE] [--archive-dir PATH] --confirm RESTORE
+  sudo bash oscar.sh usb-backup authorize-key-export [--ttl-seconds 300 | --revoke]
   sudo bash oscar.sh usb-backup install-agent
 EOF
 }
@@ -1781,6 +2136,7 @@ case $action in
     status) cmd_status "$@" ;;
     verify) cmd_verify "$@" ;;
     restore) cmd_restore "$@" ;;
+    authorize-key-export) cmd_authorize_key_export "$@" ;;
     install-agent) cmd_install_agent "$@" ;;
     agent-tick) cmd_agent_tick "$@" ;;
     help|--help|-h) usage ;;

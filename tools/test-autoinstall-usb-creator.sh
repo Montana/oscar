@@ -69,7 +69,18 @@ if grep -Fq 'StrongPortalAdmin!2026' "$work_dir/rendered-user-data.yaml"; then
     exit 1
 fi
 
-# Verify PBKDF2 hashing for initial OSCAR web admin password matches OSCAR PBKDF2Credential format
+# Verify omitting --password-file generates a random per-USB SHA-512 hash (never the public template default)
+bash "$pkg_root/create-autoinstall-usb.sh" \
+    --hostname portal-gate-02 \
+    --username siteadmin \
+    --render-user-data-only "$work_dir/rendered-random-pw.yaml"
+if grep -Fq '$6$oscar3110field$' "$work_dir/rendered-random-pw.yaml"; then
+    printf 'FAIL: Omitting --password-file left hardcoded template default hash active.\n' >&2
+    exit 1
+fi
+grep -Eq 'password: "\$6\$[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}"' "$work_dir/rendered-random-pw.yaml"
+
+# Verify PBKDF2 hashing for initial OSCAR web admin password matches OSCAR PBKDF2WithHmacSHA256 (310,000 iters) format
 python3 - "$pkg_root/create-autoinstall-usb.sh" <<'PY'
 import base64, hashlib, subprocess, sys
 
@@ -77,16 +88,16 @@ script = sys.argv[1]
 pw = "TurnkeyPortal!2026#Admin"
 cmd = f'source <(sed -n "/^hash_oscar_pbkdf2_password()/,/^}}/p" "{script}"); hash_oscar_pbkdf2_password "{pw}"'
 line = subprocess.check_output(["bash", "-c", cmd], text=True).strip()
-assert line.startswith("# PBKDF2_PREENCODED:PBKDF2WithHmacSHA1:16:"), f"Unexpected header: {line}"
+assert line.startswith("# PBKDF2_PREENCODED:PBKDF2WithHmacSHA256:310000:"), f"Unexpected header: {line}"
 assert pw not in line, "Plaintext password leaked!"
 parts = line.split(":")
-# ['# PBKDF2_PREENCODED', 'PBKDF2WithHmacSHA1', '16', b64_salt, b64_dk]
+# ['# PBKDF2_PREENCODED', 'PBKDF2WithHmacSHA256', '310000', b64_salt, b64_dk]
 assert len(parts) == 5, f"Unexpected parts: {parts}"
 salt = base64.b64decode(parts[3])
 dk = base64.b64decode(parts[4])
-assert len(salt) == 16 and len(dk) == 16
-expected = hashlib.pbkdf2_hmac("sha1", pw.encode("utf-8"), salt, 65536, dklen=16)
-assert dk == expected, "PBKDF2 derived key mismatch!"
+assert len(salt) == 16 and len(dk) == 32
+expected = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, 310000, dklen=32)
+assert dk == expected, "PBKDF2-SHA256 derived key mismatch!"
 PY
 
 # Verify stage_spreadsheet_csv returns bare bucket object key (never 'spreadsheets/' prefix)

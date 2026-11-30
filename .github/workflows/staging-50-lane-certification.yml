@@ -124,11 +124,22 @@ jobs:
           done
           echo "is_admin=${is_admin}" >> "$GITHUB_OUTPUT"
 
+          is_raw_commit_sha() {
+            local val="$1"
+            printf '%s' "$val" | grep -Eq '^[0-9a-fA-F]{7,40}$'
+          }
+
           is_non_default_branch() {
             local repo="$1" val="$2"
             [ -n "$val" ] || return 1
+            if is_raw_commit_sha "$val"; then
+              return 1
+            fi
             local lc
             lc=$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')
+            case "$lc" in
+              head~*|head^*|refs/tags/*|tags/*) return 1 ;;
+            esac
             case "$repo" in
               oscar)
                 case "$lc" in
@@ -160,6 +171,18 @@ jobs:
               echo "::error::Non-Admin maintainers cannot disable mandatory @pre-test ZFS rollback (rollback_after_test must be true)."
               exit 2
             fi
+            for ref_pair in \
+              "oscar_ref:${INPUT_OSCAR_REF}" \
+              "modules_branch:${INPUT_MODULES_BRANCH}" \
+              "viewer_branch:${INPUT_VIEWER_BRANCH}" \
+              "addons_branch:${INPUT_ADDONS_BRANCH}"; do
+              ref_key="${ref_pair%%:*}"
+              ref_val="${ref_pair#*:}"
+              if [ -n "$ref_val" ] && is_raw_commit_sha "$ref_val"; then
+                echo "::error::Non-Admin maintainers cannot target raw commit SHAs in ${ref_key} (got: ${ref_val}); specify a named feature branch."
+                exit 2
+              fi
+            done
             if [ -n "$INPUT_MODULES_BRANCH" ] && ! is_non_default_branch modules "$INPUT_MODULES_BRANCH"; then
               echo "::error::modules_branch must target a non-default feature branch (got: ${INPUT_MODULES_BRANCH})."
               exit 2
@@ -291,16 +314,31 @@ jobs:
           INPUT_ADDONS_BRANCH: ${{ inputs.addons_branch }}
         run: |
           set -euo pipefail
-          zip_path=$(ls -1 build/distributions/oscar-*.zip | head -n 1)
-          [ -f "$zip_path" ] || { echo "::error::Connected release ZIP not produced."; exit 1; }
-          zip_name=$(basename "$zip_path")
-          zip_sha=$(sha256sum "$zip_path" | awk '{print $1}')
-          oscar_sha=$(git rev-parse --short HEAD)
-          mod_sha=$(git -C include/osh-oakridge-modules rev-parse --short HEAD)
-          view_sha=$(git -C web/oscar-viewer rev-parse --short HEAD)
-          add_sha=$(git -C include/osh-addons rev-parse --short HEAD)
-          safe_ref=$(printf '%s' "$INPUT_OSCAR_REF" | sed -E 's/[^A-Za-z0-9._-]+/-/g' | cut -c1-48)
+          # H-12: Reset PATH and use absolute system binaries so untrusted branch
+          # ./build-all.sh cannot hijack tools via $GITHUB_PATH poisoning.
+          export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          zip_path=$(/usr/bin/find build/distributions -maxdepth 1 -type f -name 'oscar-*.zip' | /usr/bin/sort | /usr/bin/head -n 1)
+          [ -n "$zip_path" ] && [ -f "$zip_path" ] && [ ! -L "$zip_path" ] || { echo "::error::Connected release ZIP not produced."; exit 1; }
+          zip_name=$(/usr/bin/basename -- "$zip_path")
+          if ! printf '%s' "$zip_name" | /usr/bin/grep -Eq '^oscar-[0-9A-Za-z._-]{1,96}\.zip$' || [[ "$zip_name" == *..* ]]; then
+            echo "::error::Rejected unsafe packaged ZIP filename: ${zip_name}"
+            exit 2
+          fi
+          zip_sha=$(/usr/bin/sha256sum -- "$zip_path" | /usr/bin/awk '{print tolower($1)}')
+          if ! printf '%s' "$zip_sha" | /usr/bin/grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::Computed invalid SHA-256 digest."
+            exit 2
+          fi
+          oscar_sha=$(/usr/bin/git rev-parse --short HEAD)
+          mod_sha=$(/usr/bin/git -C include/osh-oakridge-modules rev-parse --short HEAD)
+          view_sha=$(/usr/bin/git -C web/oscar-viewer rev-parse --short HEAD)
+          add_sha=$(/usr/bin/git -C include/osh-addons rev-parse --short HEAD)
+          safe_ref=$(printf '%s' "$INPUT_OSCAR_REF" | /usr/bin/sed -E 's/[^A-Za-z0-9._-]+/-/g' | /usr/bin/cut -c1-48)
           build_label="branch-${safe_ref}-${oscar_sha}"
+          if ! printf '%s' "$build_label" | /usr/bin/grep -Eq '^branch-[0-9A-Za-z._-]{1,80}$' || [[ "$build_label" == *..* ]]; then
+            echo "::error::Generated invalid build_label: ${build_label}"
+            exit 2
+          fi
           resolved="oscar=${INPUT_OSCAR_REF}@${oscar_sha}; modules=${INPUT_MODULES_BRANCH:-pinned}@${mod_sha}; viewer=${INPUT_VIEWER_BRANCH:-pinned}@${view_sha}; addons=${INPUT_ADDONS_BRANCH:-pinned}@${add_sha}"
           echo "zip_name=${zip_name}" >> "$GITHUB_OUTPUT"
           echo "zip_sha256=${zip_sha}" >> "$GITHUB_OUTPUT"
@@ -347,6 +385,7 @@ jobs:
           BRANCH_RESOLVED_SUMMARY: ${{ needs.build-branch-release.outputs.resolved_summary }}
         run: |
           set -euo pipefail
+          export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
           case "$INPUT_SUITE" in
             smoke|full) ;;
@@ -360,10 +399,36 @@ jobs:
             fi
           fi
 
+          if [ "$INPUT_DEPLOY_BRANCH" = "true" ]; then
+            # H-12: Strictly validate all outputs received from the branch build job
+            # before invoking privileged sudo /usr/local/bin/oscar-self-test.
+            if ! printf '%s' "$BRANCH_ZIP_NAME" | grep -Eq '^oscar-[0-9A-Za-z._-]{1,96}\.zip$' || [[ "$BRANCH_ZIP_NAME" == *..* ]]; then
+              echo "::error::Rejected invalid zip_name output from build job: ${BRANCH_ZIP_NAME}"
+              exit 2
+            fi
+            if ! printf '%s' "$BRANCH_ZIP_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+              echo "::error::Rejected invalid zip_sha256 output from build job: ${BRANCH_ZIP_SHA256}"
+              exit 2
+            fi
+            if ! printf '%s' "$BRANCH_BUILD_LABEL" | grep -Eq '^branch-[0-9A-Za-z._-]{1,80}$' || [[ "$BRANCH_BUILD_LABEL" == *..* ]]; then
+              echo "::error::Rejected invalid build_label output from build job: ${BRANCH_BUILD_LABEL}"
+              exit 2
+            fi
+            zip_file="${RUNNER_TEMP}/branch-candidate/${BRANCH_ZIP_NAME}"
+            if [ ! -f "$zip_file" ] || [ -L "$zip_file" ]; then
+              echo "::error::Downloaded branch release ZIP is missing or unsafe: ${zip_file}"
+              exit 2
+            fi
+            actual_zip_sha=$(/usr/bin/sha256sum -- "$zip_file" | /usr/bin/awk '{print tolower($1)}')
+            if [ "$actual_zip_sha" != "$BRANCH_ZIP_SHA256" ]; then
+              echo "::error::Branch release ZIP SHA-256 mismatch on staging runner (expected ${BRANCH_ZIP_SHA256}, got ${actual_zip_sha})."
+              exit 2
+            fi
+          fi
+
           before_id=$(sudo -n /usr/local/bin/oscar-self-test latest-result-id 2>/dev/null || true)
           set +e
           if [ "$INPUT_DEPLOY_BRANCH" = "true" ]; then
-            zip_file="${RUNNER_TEMP}/branch-candidate/${BRANCH_ZIP_NAME}"
             args=(
               "--zip" "$zip_file"
               "--sha256" "$BRANCH_ZIP_SHA256"
@@ -406,9 +471,10 @@ jobs:
           sudo -n /usr/local/bin/oscar-self-test export-redacted-report "${export_args[@]}" || true
 
           if [ "$INPUT_DEPLOY_BRANCH" = "true" ]; then
+            safe_summary=$(printf '%s' "$BRANCH_RESOLVED_SUMMARY" | /usr/bin/tr -cd 'A-Za-z0-9._/@;= -' | /usr/bin/cut -c1-240)
             {
               echo "### Ephemeral Branch Staging Test"
-              echo "- **Target Refs:** \`${BRANCH_RESOLVED_SUMMARY}\`"
+              echo "- **Target Refs:** \`${safe_summary}\`"
               echo "- **Release ZIP SHA-256:** \`${BRANCH_ZIP_SHA256}\`"
               echo "- **Rollback:** Mandatory \`@pre-test\` ZFS rollback + baseline Docker image restore completed"
               echo ""

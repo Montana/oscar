@@ -744,7 +744,9 @@ assert_deployment_paths_safe() {
     done
     for leaf in "$script_dir/.env" "$script_dir/secrets/oscar-admin-password.txt" \
         "$script_dir/secrets/oscar-db-password.txt" "$script_dir/secrets/postgres-bootstrap-password.txt" \
-        "$script_dir/secrets/backup-key.txt" "$script_dir/tls/server.crt" "$script_dir/tls/server.key"; do
+        "$script_dir/secrets/backup-key.txt" "$script_dir/secrets/release-signing-pubkey.pem" \
+        "$script_dir/release-signing-pubkey.pem" \
+        "$script_dir/tls/server.crt" "$script_dir/tls/server.key"; do
         if [[ -e $leaf || -L $leaf ]]; then
             [[ -f $leaf && ! -L $leaf ]] || fail "Deployment credential file is unsafe: $leaf"
         fi
@@ -756,7 +758,32 @@ protect_deployment_files() {
     # Compose file-backed secrets retain host file modes. The protected parent
     # prevents host traversal while 0644 lets the non-root containers read mounts.
     chmod 644 "$script_dir"/secrets/*.txt "$script_dir/tls/server.crt" "$script_dir/tls/server.key"
+    # backup-key.txt is host-only (never mounted into containers): enforce 0600.
+    if [[ -f $script_dir/secrets/backup-key.txt && ! -L $script_dir/secrets/backup-key.txt ]]; then
+        chmod 600 "$script_dir/secrets/backup-key.txt"
+    fi
+    for pub in "$script_dir/secrets/release-signing-pubkey.pem" "$script_dir/release-signing-pubkey.pem"; do
+        if [[ -f $pub && ! -L $pub ]]; then
+            if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+                chown 0:0 "$pub" 2>/dev/null || true
+            fi
+            chmod 644 "$pub"
+        fi
+    done
     chmod 600 "$script_dir/.env"
+}
+
+harden_runtime_config_permissions() {
+    compose ps --status running oscar 2>/dev/null | grep -q oscar || return 0
+    compose exec -T oscar sh -eu -c '
+        umask 077
+        [ -d /var/lib/oscar/.moduledata ] && [ ! -L /var/lib/oscar/.moduledata ] && chmod 0700 /var/lib/oscar/.moduledata
+        for f in /var/lib/oscar/config.json /var/lib/oscar/config.json.bak* /var/lib/oscar/config.json.tmp* /var/lib/oscar/.moduledata/oscar-identity.json*; do
+            if [ -f "$f" ] && [ ! -L "$f" ]; then
+                chmod 0600 "$f"
+            fi
+        done
+    ' >/dev/null 2>&1 || true
 }
 
 allow_docker_desktop_bind_mount_access() {
@@ -794,6 +821,19 @@ assert_deployment_images_available() {
     ((${#missing[@]} == 0)) || fail "Required container images are unavailable: ${missing[*]}. Run 'oscar init' or 'oscar upgrade'."
 }
 
+refresh_build_context_mtimes() {
+    # Gradle 9 reproducible release ZIPs stamp every entry with 1980-02-01 00:00:00.
+    # Docker BuildKit's incremental local context transfer (fsutil) skips sending
+    # files whose (path, size, mtime, mode) match a previously cached build context,
+    # even when --no-cache is passed. Refreshing regular-file mtimes before building
+    # guarantees BuildKit transfers this release's exact bytes for same-size HTML/JS/JARs.
+    local ctx_dir
+    for ctx_dir in "$script_dir/osh-node-oscar" "$script_dir/docker" "$script_dir/postgis"; do
+        [[ -d $ctx_dir && ! -L $ctx_dir ]] || continue
+        find "$ctx_dir" -type f -exec touch -m -- {} +
+    done
+}
+
 prepare_deployment_images() {
     local missing=() image
     if [[ -f $script_dir/offline-images.tar ]]; then
@@ -809,6 +849,7 @@ prepare_deployment_images() {
         # bytes came from this extracted release (and can otherwise leave an
         # older PostGIS restore helper paired with a newer OSCAR image).
         heading 'Building deployment images'
+        refresh_build_context_mtimes
         compose build oscar postgres
 
         # Recheck the complete inventory after building the two local images.
@@ -1598,6 +1639,7 @@ case "$command_name" in
             compose up --detach --no-build --pull never --wait --wait-timeout 240
             ensure_storage_database_features
             finalize_pending_fresh_init
+            harden_runtime_config_permissions
             if [[ ${OSCAR_KEEP_BOOTSTRAP_SECRET:-false} != true ]]; then
                 write_secret "$script_dir/secrets/oscar-admin-password.txt" '# CONSUMED_AT_INIT: Initial bootstrap password hashed into OSCAR state; manage accounts in OSCAR Viewer -> Users & Access.'
                 protect_deployment_files
@@ -1616,6 +1658,7 @@ case "$command_name" in
         compose up --detach --no-build --pull never --wait --wait-timeout 240
         ensure_storage_database_features
         finalize_pending_fresh_init
+        harden_runtime_config_permissions
         [[ -f "$script_dir/oscar-usb-backup.sh" ]] && bash "$script_dir/oscar-usb-backup.sh" install-agent >/dev/null 2>&1 || true
         [[ -f "$script_dir/oscar-sandbox.sh" ]] && bash "$script_dir/oscar-sandbox.sh" install-agent >/dev/null 2>&1 || true
         [[ -f "$script_dir/oscar-update.sh" ]] && bash "$script_dir/oscar-update.sh" install-agent >/dev/null 2>&1 || true
@@ -1634,6 +1677,7 @@ case "$command_name" in
         compose up --detach --no-build --pull never --wait --wait-timeout 240
         ensure_storage_database_features
         finalize_pending_fresh_init
+        harden_runtime_config_permissions
         [[ -f "$script_dir/oscar-usb-backup.sh" ]] && bash "$script_dir/oscar-usb-backup.sh" install-agent >/dev/null 2>&1 || true
         [[ -f "$script_dir/oscar-sandbox.sh" ]] && bash "$script_dir/oscar-sandbox.sh" install-agent >/dev/null 2>&1 || true
         [[ -f "$script_dir/oscar-update.sh" ]] && bash "$script_dir/oscar-update.sh" install-agent >/dev/null 2>&1 || true
@@ -1757,6 +1801,7 @@ case "$command_name" in
             reset_receipt=$(printf '%s\n' "$new_reset_pw" | docker run --rm --interactive --network none --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev --workdir /var/lib/oscar --user 10001:10001 --entrypoint java --volume oscar_oscar_state:/var/lib/oscar "$(oscar_image)" -classpath '/opt/oscar/lib/*' org.sensorhub.impl.security.session.BreakGlassAdminResetTool apply-offline "${reset_tool_args[@]}")
         fi
         unset new_reset_pw
+        harden_runtime_config_permissions
 
         if command -v logger >/dev/null 2>&1; then
             logger -p authpriv.notice -t oscar-security "BREAK_GLASS_PASSWORD_RESET user=${reset_user} actor=${reset_actor}" 2>/dev/null || true
@@ -1809,6 +1854,7 @@ case "$command_name" in
         bash "$script_dir/oscar-storage.sh" upgrade-state
         ensure_storage_database_features
         finalize_pending_fresh_init
+        harden_runtime_config_permissions
         [[ -f "$script_dir/oscar-usb-backup.sh" ]] && bash "$script_dir/oscar-usb-backup.sh" install-agent >/dev/null 2>&1 || true
         [[ -f "$script_dir/oscar-sandbox.sh" ]] && bash "$script_dir/oscar-sandbox.sh" install-agent >/dev/null 2>&1 || true
         [[ -f "$script_dir/oscar-update.sh" ]] && bash "$script_dir/oscar-update.sh" install-agent >/dev/null 2>&1 || true

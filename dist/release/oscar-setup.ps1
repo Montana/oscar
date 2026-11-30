@@ -808,6 +808,8 @@ function Assert-DeploymentPathsSafe {
         (Join-Path $ScriptRoot 'secrets\oscar-db-password.txt'),
         (Join-Path $ScriptRoot 'secrets\postgres-bootstrap-password.txt'),
         (Join-Path $ScriptRoot 'secrets\backup-key.txt'),
+        (Join-Path $ScriptRoot 'secrets\release-signing-pubkey.pem'),
+        (Join-Path $ScriptRoot 'release-signing-pubkey.pem'),
         (Join-Path $ScriptRoot 'tls\server.crt'),
         (Join-Path $ScriptRoot 'tls\server.key'))) {
         $item = Get-Item -LiteralPath $leaf -Force -ErrorAction SilentlyContinue
@@ -881,8 +883,30 @@ function Assert-DeploymentImagesAvailable {
     }
 }
 
+function Update-BuildContextTimestamps {
+    # Gradle 9 reproducible release ZIPs stamp every entry with 1980-02-01 00:00:00.
+    # Docker BuildKit's incremental local context transfer (fsutil) skips sending
+    # files whose (path, size, mtime, mode) match a previously cached build context,
+    # even when --no-cache is passed. Refreshing regular-file mtimes before building
+    # guarantees BuildKit transfers this release's exact bytes for same-size HTML/JS/JARs.
+    $nowUtc = [DateTime]::UtcNow
+    foreach ($relCtx in @('osh-node-oscar', 'docker', 'postgis')) {
+        $ctxPath = Join-Path $ScriptRoot $relCtx
+        if (-not (Test-Path -LiteralPath $ctxPath -PathType Container)) { continue }
+        $ctxDirItem = Get-Item -LiteralPath $ctxPath -Force
+        if (($ctxDirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        Get-ChildItem -LiteralPath $ctxPath -Recurse -File -Force | ForEach-Object {
+            if (($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                if ($_.IsReadOnly) { $_.IsReadOnly = $false }
+                $_.LastWriteTimeUtc = $nowUtc
+            }
+        }
+    }
+}
+
 function Build-ConnectedDeploymentImages {
     Assert-DeploymentPathsSafe
+    Update-BuildContextTimestamps
     $version = Get-ReleaseVersion
     $postgisPlatform = Get-ConfiguredEnvValue 'OSCAR_POSTGIS_PLATFORM'
     if (-not $postgisPlatform) { $postgisPlatform = 'linux/amd64' }

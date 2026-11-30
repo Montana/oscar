@@ -28,7 +28,7 @@ atomic_replace_receipt() {
 }
 is_reserved_runtime_path() {
     local candidate=$1
-    [[ $candidate =~ ^(SHA256SUMS|\.bundle-verified|\.bundle-verified\.tmp\.[A-Za-z0-9._-]+|\.env|\.oscar-init-state|\.oscar-init-state\.tmp\.[A-Za-z0-9._-]+|secrets/(oscar-admin-password|oscar-db-password|postgres-bootstrap-password|backup-key)\.txt|tls/server\.(crt|key)|pre-restore-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}/(\.env|secrets/(oscar-admin-password|oscar-db-password|postgres-bootstrap-password|backup-key)\.txt|tls/server\.(crt|key)))$ ]]
+    [[ $candidate =~ ^(SHA256SUMS|\.bundle-verified|\.bundle-verified\.tmp\.[A-Za-z0-9._-]+|\.env|\.oscar-init-state|\.oscar-init-state\.tmp\.[A-Za-z0-9._-]+|secrets/((oscar-admin-password|oscar-db-password|postgres-bootstrap-password|backup-key)\.txt|release-signing-pubkey\.pem)|tls/server\.(crt|key)|pre-restore-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}/(\.env|secrets/((oscar-admin-password|oscar-db-password|postgres-bootstrap-password|backup-key)\.txt|release-signing-pubkey\.pem)|tls/server\.(crt|key)))$ ]]
 }
 is_reserved_manifest_path() {
     local lowered

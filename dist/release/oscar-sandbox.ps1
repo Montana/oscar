@@ -141,6 +141,48 @@ function New-RandomHex {
     return ($buf | ForEach-Object { $_.ToString('x2') }) -join ''
 }
 
+function Protect-OscarSecretPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [ValidateSet('None', 'RX', 'F')][string]$DockerUsersAccess = 'None'
+    )
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $isDir = Test-Path -LiteralPath $Path -PathType Container
+    $inherit = if ($isDir) { '(OI)(CI)' } else { '' }
+    $grants = @(
+        $Path,
+        '/inheritance:r',
+        '/grant:r',
+        "*S-1-5-18:${inherit}F",
+        "*S-1-5-32-544:${inherit}F"
+    )
+    try {
+        $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $curSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $grants += "*${curSid}:${inherit}F"
+        }
+    } catch {}
+    if ($DockerUsersAccess -ne 'None') {
+        $prevNet = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try {
+            & net.exe localgroup docker-users *> $null
+            if ($LASTEXITCODE -eq 0) {
+                $grants += "docker-users:${inherit}${DockerUsersAccess}"
+            }
+        } catch {} finally { $ErrorActionPreference = $prevNet }
+    }
+    $grants += '/Q'
+    $prevAcl = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try {
+        & icacls.exe @grants *> $null
+        if ($LASTEXITCODE -ne 0) {
+            throw "icacls.exe failed protecting $Path (exit $LASTEXITCODE)."
+        }
+    } finally { $ErrorActionPreference = $prevAcl }
+}
+
 function Invoke-SandboxControlSh {
     param([string]$ShCmd, [string]$StdinText = '', [switch]$TargetSandbox)
     $oscarCid = ''
@@ -544,8 +586,12 @@ function Start-SandboxStack {
 
     $secretsDir = Join-Path $RuntimeDir 'secrets'
     $tlsDir = Join-Path $RuntimeDir 'tls'
+    New-Item -ItemType Directory -Path $RuntimeDir -Force | Out-Null
+    Protect-OscarSecretPath -Path $RuntimeDir -DockerUsersAccess 'RX'
     New-Item -ItemType Directory -Path $secretsDir -Force | Out-Null
     New-Item -ItemType Directory -Path $tlsDir -Force | Out-Null
+    Protect-OscarSecretPath -Path $secretsDir -DockerUsersAccess 'RX'
+    Protect-OscarSecretPath -Path $tlsDir -DockerUsersAccess 'F'
 
     [System.IO.File]::WriteAllText((Join-Path $secretsDir 'oscar-db-password.txt'), (New-RandomHex 24) + "`n", $Utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $secretsDir 'postgres-bootstrap-password.txt'), (New-RandomHex 24) + "`n", $Utf8NoBom)
@@ -569,19 +615,36 @@ function Start-SandboxStack {
         }
     }
 
-    $prodCert = Join-Path $ScriptRoot 'tls\server.crt'
-    $prodKey = Join-Path $ScriptRoot 'tls\server.key'
-    $altCert = Join-Path $ScriptRoot 'tls\certificate.pem'
-    $altKey = Join-Path $ScriptRoot 'tls\private-key.pem'
-    if ((Test-Path -LiteralPath $prodCert) -and (Test-Path -LiteralPath $prodKey)) {
-        Copy-Item -LiteralPath $prodCert -Destination (Join-Path $tlsDir 'certificate.pem') -Force
-        Copy-Item -LiteralPath $prodKey -Destination (Join-Path $tlsDir 'private-key.pem') -Force
-    } elseif ((Test-Path -LiteralPath $altCert) -and (Test-Path -LiteralPath $altKey)) {
-        Copy-Item -LiteralPath $altCert -Destination (Join-Path $tlsDir 'certificate.pem') -Force
-        Copy-Item -LiteralPath $altKey -Destination (Join-Path $tlsDir 'private-key.pem') -Force
+    # H-9: Always generate a fresh ephemeral self-signed TLS keypair for the
+    # disposable Training Sandbox; NEVER copy production tls\server.key into it.
+    $rawHostCn = Get-EnvFileValue -Key 'OSCAR_HOSTNAME' -DefaultValue 'localhost'
+    $hostCn = ($rawHostCn -replace '[^A-Za-z0-9._:-]', '')
+    if ([string]::IsNullOrWhiteSpace($hostCn)) { $hostCn = 'localhost' }
+    $parsedIp = $null
+    $sanExt = if ([System.Net.IPAddress]::TryParse($hostCn, [ref]$parsedIp)) {
+        "IP:$hostCn,DNS:localhost,IP:127.0.0.1"
     } else {
-        throw "TLS certificate files not found in tls\ (server.crt / server.key). Run .\oscar.bat init first."
+        "DNS:$hostCn,DNS:localhost,IP:127.0.0.1"
     }
+    $tlsGen = Invoke-DockerSafe @(
+        'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+        '--tmpfs', '/tmp:rw,noexec,nosuid,nodev', '--workdir', '/', '--user', '0:0',
+        '--entrypoint', 'openssl', '--volume', "${tlsDir}:/out", "oscar:$ver",
+        'req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-days', '7',
+        '-subj', "/CN=$hostCn", '-addext', "subjectAltName=$sanExt",
+        '-keyout', '/out/private-key.pem', '-out', '/out/certificate.pem'
+    )
+    if ($tlsGen.ExitCode -ne 0 -or (-not (Test-Path -LiteralPath (Join-Path $tlsDir 'certificate.pem'))) -or (-not (Test-Path -LiteralPath (Join-Path $tlsDir 'private-key.pem')))) {
+        throw 'Failed generating ephemeral self-signed TLS keypair for Training Sandbox.'
+    }
+    [void](Invoke-DockerSafe @(
+        'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+        '--tmpfs', '/tmp:rw,noexec,nosuid,nodev', '--workdir', '/', '--user', '0:0',
+        '--entrypoint', 'chmod', '--volume', "${tlsDir}:/tls", "oscar:$ver",
+        '0444', '/tls/certificate.pem', '/tls/private-key.pem'
+    ))
+    Protect-OscarSecretPath -Path $tlsDir -DockerUsersAccess 'RX'
+    Protect-OscarSecretPath -Path $secretsDir -DockerUsersAccess 'RX'
 
     [void](Invoke-DockerSafe @('volume', 'create', 'oscar_sandbox_state'))
     [void](Invoke-DockerSafe @('volume', 'create', 'oscar_sandbox_pg'))
@@ -679,6 +742,7 @@ function Extend-SandboxStack {
     $newExpUtc = $newExpUtcDt.ToString('yyyy-MM-ddTHH:mm:ssZ')
 
     New-Item -ItemType Directory -Path $RuntimeDir -Force | Out-Null
+    Protect-OscarSecretPath -Path $RuntimeDir -DockerUsersAccess 'RX'
     [System.IO.File]::WriteAllLines(
         $metaFile,
         @(

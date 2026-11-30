@@ -171,10 +171,10 @@ public static class OscarSha512Crypt {
         }
         byte[] pwBytes = Encoding.UTF8.GetBytes(password);
         byte[] dk;
-        using (Rfc2898DeriveBytes kdf = new Rfc2898DeriveBytes(pwBytes, salt, 65536)) {
-            dk = kdf.GetBytes(16);
+        using (Rfc2898DeriveBytes kdf = new Rfc2898DeriveBytes(pwBytes, salt, 310000, HashAlgorithmName.SHA256)) {
+            dk = kdf.GetBytes(32);
         }
-        return "# PBKDF2_PREENCODED:PBKDF2WithHmacSHA1:16:" + Convert.ToBase64String(salt) + ":" + Convert.ToBase64String(dk);
+        return "# PBKDF2_PREENCODED:PBKDF2WithHmacSHA256:310000:" + Convert.ToBase64String(salt) + ":" + Convert.ToBase64String(dk);
     }
 }
 '@
@@ -468,8 +468,8 @@ public static class OscarOneSheetPdfWriter {
             linuxPwDisplay = "[Pre-hashed SHA-512 supplied; plaintext unavailable]";
             linuxPwMono = false;
         } else {
-            linuxPwDisplay = "OscarChangeMe!24  (TEMPLATE DEFAULT -- run: passwd " + username + ")";
-            linuxPwMono = true;
+            linuxPwDisplay = "[Random per-USB password generated; rotate after first boot via: passwd " + username + "]";
+            linuxPwMono = false;
         }
 
         string oscarWebDisplay;
@@ -864,6 +864,23 @@ function Read-SshKeysFromFiles([string[]]$KeyPaths) {
     return ,([string[]]$keys.ToArray())
 }
 
+function New-RandomUsbPassword([int]$Length = 20) {
+    $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%+=_-'
+    $chars = New-Object char[] $Length
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $buf = New-Object byte[] 1
+        $limit = [int](256 - (256 % $alphabet.Length))
+        for ($i = 0; $i -lt $Length; $i++) {
+            do { $rng.GetBytes($buf) } while ($buf[0] -ge $limit)
+            $chars[$i] = $alphabet[$buf[0] % $alphabet.Length]
+        }
+    } finally {
+        $rng.Dispose()
+    }
+    return (-join $chars)
+}
+
 function Build-CustomUserData([string]$TemplatePath, [string]$HostVal, [string]$UserVal, [string]$PassHash, [string]$LuksPass, [bool]$ReqSudoPw, [bool]$KeysOnly, [string[]]$AuthorizedKeys) {
     if (-not (Test-Path -LiteralPath $TemplatePath -PathType Leaf)) {
         throw "Missing autoinstall template: $TemplatePath"
@@ -910,10 +927,13 @@ function Build-CustomUserData([string]$TemplatePath, [string]$HostVal, [string]$
         if ($AuthorizedKeys.Count -gt 0 -and -not $replacedKeys -and $line -match '^\s*authorized-keys:\s*\[\]\s*$') {
             $outLines.Add('    authorized-keys:')
             foreach ($k in $AuthorizedKeys) {
-                $cleanKey = $k.Trim() -replace '"', '\"'
-                if ($cleanKey) {
-                    $outLines.Add("      - `"$cleanKey`"")
+                $trimmedKey = $k.Trim()
+                if (-not $trimmedKey) { continue }
+                if ($trimmedKey -match '[\x00-\x1F\x7F]') {
+                    throw 'SSH authorized key contains forbidden control characters.'
                 }
+                $quotedKey = ConvertTo-JsonEscapedScalar $trimmedKey
+                $outLines.Add("      - $quotedKey")
             }
             $replacedKeys = $true
             continue
@@ -1103,6 +1123,13 @@ function Invoke-BuildAutoinstallUsb(
     }
     if (-not (Test-ValidLinuxUsername $UserVal)) {
         throw "Invalid Linux Username '$UserVal' (use lowercase letters, digits, underscore, or hyphen)."
+    }
+    if (-not $PassHash) {
+        $generatedLinuxPw = New-RandomUsbPassword 20
+        $PassHash = [OscarSha512Crypt]::Crypt($generatedLinuxPw, '')
+        if (-not $SkipOneSheetPdf) { $LinuxPasswordPlain = $generatedLinuxPw }
+        & $emit "No Linux password provided; generated a unique random per-USB initial password for '$UserVal'." 3
+        $generatedLinuxPw = ''
     }
     if (-not $UbuntuIso -or -not (Test-Path -LiteralPath $UbuntuIso -PathType Leaf)) {
         throw "Ubuntu 24.04 Live Server ISO not found: $UbuntuIso"
@@ -1922,7 +1949,7 @@ if ($OscarAdminPasswordFile) {
     }
     if ($opwFromFile.StartsWith('# PBKDF2_PREENCODED:')) {
         $OscarAdminPasswordHash = $opwFromFile
-    } elseif ($opwFromFile.StartsWith('PBKDF2WithHmacSHA1:')) {
+    } elseif ($opwFromFile.StartsWith('PBKDF2WithHmacSHA256:') -or $opwFromFile.StartsWith('PBKDF2WithHmacSHA1:')) {
         $OscarAdminPasswordHash = "# PBKDF2_PREENCODED:$opwFromFile"
     } else {
         if ($opwFromFile.Length -lt 14) {
@@ -1933,6 +1960,7 @@ if ($OscarAdminPasswordFile) {
     }
     $opwFromFile = ''
 } elseif ($OscarAdminPassword) {
+    Write-Warning 'Passing -OscarAdminPassword on the command line may expose it in process history; prefer -OscarAdminPasswordFile.'
     if ($OscarAdminPassword.Length -lt 14) {
         throw 'Initial OSCAR Web administrator password must contain at least 14 characters.'
     }
@@ -1940,8 +1968,8 @@ if ($OscarAdminPasswordFile) {
     if (-not $NoOneSheetPdf) { $oscarWebPwForSheet = $OscarAdminPassword }
     $OscarAdminPassword = ''
 } elseif ($OscarAdminPasswordHash -and -not $OscarAdminPasswordHash.StartsWith('# PBKDF2_PREENCODED:')) {
-    if (-not $OscarAdminPasswordHash.StartsWith('PBKDF2WithHmacSHA1:')) {
-        throw '-OscarAdminPasswordHash must start with PBKDF2WithHmacSHA1: or # PBKDF2_PREENCODED:.'
+    if (-not ($OscarAdminPasswordHash.StartsWith('PBKDF2WithHmacSHA256:') -or $OscarAdminPasswordHash.StartsWith('PBKDF2WithHmacSHA1:'))) {
+        throw '-OscarAdminPasswordHash must start with PBKDF2WithHmacSHA256:, PBKDF2WithHmacSHA1:, or # PBKDF2_PREENCODED:.'
     }
     $OscarAdminPasswordHash = "# PBKDF2_PREENCODED:$OscarAdminPasswordHash"
 }
@@ -1982,6 +2010,11 @@ if ($RenderOneSheetPdfOnly) {
 if ($RenderUserDataOnly) {
     if ($SshKeysOnly -and $resolvedSshKeys.Count -eq 0) {
         throw '-SshKeysOnly requires at least one -SshKeyFile so SSH access is not locked out.'
+    }
+    if (-not $PasswordHash) {
+        $generatedRenderPw = New-RandomUsbPassword 20
+        $PasswordHash = [OscarSha512Crypt]::Crypt($generatedRenderPw, '')
+        $generatedRenderPw = ''
     }
     $rendered = Build-CustomUserData $TemplateUserData $Hostname $Username $PasswordHash $luksPassphrase ([bool]$RequireSudoPassword) ([bool]$SshKeysOnly) $resolvedSshKeys.ToArray()
     [IO.File]::WriteAllText([IO.Path]::GetFullPath($RenderUserDataOnly), $rendered, $Utf8NoBom)
@@ -2172,7 +2205,11 @@ if ($ConfirmToken -cne 'ERASE-USB') {
 }
 
 if (-not $PasswordHash) {
-    Write-Warning "No custom password supplied for '$Username'; change the template bootstrap password immediately after first boot via 'passwd $Username'!"
+    $generatedCliPw = New-RandomUsbPassword 20
+    $PasswordHash = [OscarSha512Crypt]::Crypt($generatedCliPw, '')
+    if (-not $NoOneSheetPdf) { $linuxPwForSheet = $generatedCliPw }
+    Write-Warning "No custom password supplied for '$Username'; generated a unique random per-USB initial password (recorded on the Technician Handover One-Sheet PDF). Rotate it via 'passwd $Username' after first boot."
+    $generatedCliPw = ''
 }
 
 $savedCliPdf = Invoke-BuildAutoinstallUsb `
