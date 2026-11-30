@@ -510,7 +510,7 @@ function Assert-ReleaseSignature {
     $pubKey = Resolve-ReleaseSigningPubKey
     if ([string]::IsNullOrWhiteSpace($pubKey)) {
         if ($required) {
-            throw 'OSCAR_REQUIRE_SIGNED_UPDATES=true is set, but no release signing public key was found at secrets\release-signing-pubkey.pem or %ProgramData%\OSCAR\release-signing-pubkey.pem.'
+            throw 'OSCAR_REQUIRE_SIGNED_UPDATES=true is set, but no release signing public key was found at secrets\release-signing-pubkey.pem, release-signing-pubkey.pem, or %ProgramData%\OSCAR\release-signing-pubkey.pem.'
         }
         return
     }
@@ -584,22 +584,44 @@ function Assert-ReleaseSignature {
         }
     }
     $verifyDir = Join-Path $WorkTmp 'sig-verify'
+    if (Test-Path -LiteralPath $verifyDir) {
+        Remove-Item -LiteralPath $verifyDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     New-Item -ItemType Directory -Path $verifyDir -Force | Out-Null
     Protect-OscarSecretPath -Path $verifyDir -DockerUsersAccess 'RX'
     $rawSigFile = Join-Path $verifyDir 'release.sig.bin'
-    $pubCopy = Join-Path $verifyDir 'pubkey.pem'
     [IO.File]::WriteAllBytes($rawSigFile, $sigRaw)
-    Copy-Item -LiteralPath $pubKey -Destination $pubCopy -Force
+
+    # Extract 1..16 PEM PUBLIC KEY blocks to support zero-downtime key rotation.
+    $pubText = [IO.File]::ReadAllText($pubKey)
+    $pemMatches = [regex]::Matches($pubText, '-----BEGIN PUBLIC KEY-----\r?\n[\s\S]*?-----END PUBLIC KEY-----')
+    if ($pemMatches.Count -eq 0) {
+        throw "No valid PEM PUBLIC KEY block found in $pubKey."
+    }
+    if ($pemMatches.Count -gt 16) {
+        throw "Refused release signing key bundle with $($pemMatches.Count) keys (max 16): $pubKey."
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $keyFiles = @()
+    for ($idx = 0; $idx -lt $pemMatches.Count; $idx++) {
+        $keyLeaf = ('key-{0:D2}.pem' -f ($idx + 1))
+        $keyPath = Join-Path $verifyDir $keyLeaf
+        $normalizedPem = (($pemMatches[$idx].Value -replace "`r`n", "`n").Trim()) + "`n"
+        [IO.File]::WriteAllText($keyPath, $normalizedPem, $utf8NoBom)
+        $keyFiles += $keyPath
+    }
 
     $opensslCmd = Get-Command 'openssl' -ErrorAction SilentlyContinue
     if ($opensslCmd) {
         $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
         try {
-            & $opensslCmd.Source pkeyutl -verify -pubin -inkey $pubCopy -rawin -in $ZipPath -sigfile $rawSigFile *> $null
-            if ($LASTEXITCODE -ne 0) {
-                throw "Detached Ed25519 release signature verification failed for $ZipPath."
+            foreach ($keyPath in $keyFiles) {
+                & $opensslCmd.Source pkeyutl -verify -pubin -inkey $keyPath -rawin -in $ZipPath -sigfile $rawSigFile *> $null
+                if ($LASTEXITCODE -eq 0) {
+                    return
+                }
             }
-            return
+            throw "Detached Ed25519 release signature verification failed for $ZipPath against all $($keyFiles.Count) pinned key(s) in $pubKey."
         } finally { $ErrorActionPreference = $prev }
     }
 
@@ -609,14 +631,18 @@ function Assert-ReleaseSignature {
     Protect-OscarSecretPath -Path $zipDir -DockerUsersAccess 'RX'
     $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try {
-        & docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges `
-            --tmpfs /tmp:rw,noexec,nosuid,nodev --workdir / --user 10001:10001 `
-            -v "${verifyDir}:/verify:ro" -v "${zipDir}:/bundle:ro" `
-            --entrypoint openssl "oscar:$ver" `
-            pkeyutl -verify -pubin -inkey /verify/pubkey.pem -rawin -in "/bundle/$zipLeaf" -sigfile /verify/release.sig.bin *> $null
-        if ($LASTEXITCODE -ne 0) {
-            throw "Detached Ed25519 release signature verification failed for $ZipPath."
+        foreach ($keyPath in $keyFiles) {
+            $keyLeaf = Split-Path -Leaf $keyPath
+            & docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges `
+                --tmpfs /tmp:rw,noexec,nosuid,nodev --workdir / --user 10001:10001 `
+                -v "${verifyDir}:/verify:ro" -v "${zipDir}:/bundle:ro" `
+                --entrypoint openssl "oscar:$ver" `
+                pkeyutl -verify -pubin -inkey "/verify/$keyLeaf" -rawin -in "/bundle/$zipLeaf" -sigfile /verify/release.sig.bin *> $null
+            if ($LASTEXITCODE -eq 0) {
+                return
+            }
         }
+        throw "Detached Ed25519 release signature verification failed for $ZipPath against all $($keyFiles.Count) pinned key(s) in $pubKey."
     } finally { $ErrorActionPreference = $prev }
 }
 

@@ -45,6 +45,23 @@ Every deployment initialized on **OSCAR 4.0.1 or newer** upgrades cleanly in pla
   4. Copy **only** `.env`, `secrets/`, and `tls/` from the prior release directory into the new directory.
   5. Run `.\oscar.bat upgrade` (Windows) or `sudo bash oscar.sh upgrade` (Ubuntu). Setup enforces the `>= 4.0.0` upgrade floor, validates volume/root ownership, executes any PostgreSQL major-version upgrade side-by-side inside `oscar_postgres_data` with instant zero-copy rollback on failure, and force-recreates all containers while preserving `oscar_oscar_state`, `oscar_postgres_data`, and external archive/backup roots. See **Upgrade** in [Administrator Guide](../dist/release/DEPLOYMENT.md).
 
+### Release Signing, Key Rotation & Maintainer Handoff (Ed25519)
+
+OSCAR supports automatic cryptographic signing of every connected and offline release archive (`.zip.sig`) and checksum manifest (`OSCAR-<version>-SHA256SUMS.txt.sig`) using a **persistent organization Ed25519 signing keypair** stored in GitHub Actions so that day-to-day releases and long-term maintainer transitions require **zero personal laptop keys**:
+
+- **How it works for future maintainers:**
+  - The private Ed25519 signing key is stored once in the repository's encrypted GitHub Actions secret `OSCAR_RELEASE_SIGNING_PRIVATE_KEY` (and backed up in the organization's shared secret vault), while the matching public key(s) are committed at `dist/release/release-signing-pubkey.pem` and automatically bundled into every release archive.
+  - Whenever any authorized maintainer tags a release (`v4.x.y`), `.github/workflows/release.yml` automatically verifies that `OSCAR_RELEASE_SIGNING_PRIVATE_KEY` matches a pinned key in `dist/release/release-signing-pubkey.pem`, signs every `.zip` and `SHA256SUMS.txt` artifact with Ed25519, self-verifies every `.sig`, and uploads the `.sig` files alongside `release-signing-pubkey.pem` on the GitHub Release.
+  - Deployed OSCAR hosts (`oscar-update.sh` / `oscar-update.ps1`) automatically verify `.sig` signatures whenever a pinned `release-signing-pubkey.pem` is present (in `OSCAR_RELEASE_SIGNING_PUBKEY`, `secrets/release-signing-pubkey.pem`, the bundled root `release-signing-pubkey.pem`, or `/etc/oscar/release-signing-pubkey.pem` / `%ProgramData%\OSCAR\release-signing-pubkey.pem`). Set `OSCAR_REQUIRE_SIGNED_UPDATES=true` in `.env` to fail closed if no pinned key is found.
+- **Zero-downtime 2-release bridge key rotation (or maintainer handoff rotation):**
+  - Both `oscar-update.sh` and `oscar-update.ps1` accept up to `16` concatenated `-----BEGIN PUBLIC KEY-----` blocks in `release-signing-pubkey.pem`, passing verification if **any** pinned key validates the `.sig`.
+  - To rotate the signing key without breaking deployed servers:
+    1. Run `tools/init-release-signing-key.sh --rotate` off-repo to generate a new Ed25519 keypair outside git and append the new public key to `dist/release/release-signing-pubkey.pem` (`[old, new]`).
+    2. Commit `dist/release/release-signing-pubkey.pem` and tag **Bridge Release `N`** (signed by the existing `OSCAR_RELEASE_SIGNING_PRIVATE_KEY`). Deployed servers verify Release `N` with the old key and adopt the bundled `[old, new]` trust file.
+    3. Update the repository secret (`gh secret set OSCAR_RELEASE_SIGNING_PRIVATE_KEY --repo ORNL/oscar < <new-key.pem>`), archive the new key in the organization's shared vault, shred the local copy, and tag **Release `N+1`** (signed by the new key).
+    4. Optionally remove the retired first PEM block in **Release `N+2`**.
+- **Break-glass recovery & independent forks:** If the original private key is ever lost without a bridge release, any repository admin can run `tools/init-release-signing-key.sh --force`, replace `OSCAR_RELEASE_SIGNING_PRIVATE_KEY`, and publish a new release; existing sites that already pinned the lost key simply replace `secrets/release-signing-pubkey.pem` (or `/etc/oscar/release-signing-pubkey.pem`) once with the new public key before upgrading. Independent forks without `OSCAR_RELEASE_SIGNING_PRIVATE_KEY` configured build cleanly without signing (or can initialize their own keypair with `tools/init-release-signing-key.sh --force`).
+
 ---
 
 ## 2. Major New Features and Why They Were Implemented

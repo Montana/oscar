@@ -752,17 +752,21 @@ resolve_signing_pubkey() {
 }
 
 # Detached Ed25519 / minisign cryptographic release signature verification.
-# Provisioning workflow:
-#   1. Generate an offline release signing keypair:
+# Provisioning & rotation workflow:
+#   1. Generate an offline release signing keypair (outside git) and pin the public key:
+#        tools/init-release-signing-key.sh
+#      (or manually:
 #        openssl genpkey -algorithm ED25519 -out release-signing-key.pem
-#        openssl pkey -in release-signing-key.pem -pubout -out release-signing-pubkey.pem
-#      (or minisign -G -p release-signing-pubkey.pub -s release-signing.key)
-#   2. Sign each release archive off-host:
-#        openssl pkeyutl -sign -inkey release-signing-key.pem -rawin -in oscar-X.Y.Z.zip -out oscar-X.Y.Z.zip.sig
-#      (or minisign -S -s release-signing.key -m oscar-X.Y.Z.zip)
-#   3. Install the root-owned public key (0644 root:root) at:
-#        secrets/release-signing-pubkey.pem  (or /etc/oscar/release-signing-pubkey.pem)
-#      and optionally set OSCAR_REQUIRE_SIGNED_UPDATES=true in .env to fail closed if missing.
+#        openssl pkey -in release-signing-key.pem -pubout -out release-signing-pubkey.pem)
+#   2. Sign each release archive automatically in GitHub Actions via repository secret
+#      OSCAR_RELEASE_SIGNING_PRIVATE_KEY (or off-host with:
+#        openssl pkeyutl -sign -inkey release-signing-key.pem -rawin -in oscar-X.Y.Z.zip -out oscar-X.Y.Z.zip.sig)
+#   3. Multiple concatenated PEM PUBLIC KEY blocks (up to 16) are supported in
+#      release-signing-pubkey.pem for zero-downtime 2-release bridge key rotations.
+#   4. The public key is resolved from (first match): OSCAR_RELEASE_SIGNING_PUBKEY,
+#      secrets/release-signing-pubkey.pem, bundled release-signing-pubkey.pem, or
+#      /etc/oscar/release-signing-pubkey.pem. Set OSCAR_REQUIRE_SIGNED_UPDATES=true
+#      in .env to fail closed if no pinned public key is present.
 verify_release_signature() {
     local zip_path=$1 work_tmp=$2 dl_url=${3:-} log_file=$4
     local pubkey="" required=false
@@ -770,7 +774,7 @@ verify_release_signature() {
     pubkey=$(resolve_signing_pubkey || true)
     if [[ -z $pubkey ]]; then
         if $required; then
-            printf 'ERROR: OSCAR_REQUIRE_SIGNED_UPDATES=true is set, but no root-owned release signing public key was found at secrets/release-signing-pubkey.pem or /etc/oscar/release-signing-pubkey.pem.\n' >>"$log_file"
+            printf 'ERROR: OSCAR_REQUIRE_SIGNED_UPDATES=true is set, but no root-owned release signing public key was found at secrets/release-signing-pubkey.pem, release-signing-pubkey.pem, or /etc/oscar/release-signing-pubkey.pem.\n' >>"$log_file"
             return 1
         fi
         return 0
@@ -812,10 +816,15 @@ verify_release_signature() {
         return 1
     fi
 
-    # Accept raw 64-byte Ed25519 signatures or Base64-encoded 64-byte signatures.
+    # Accept raw 64-byte Ed25519 signatures or Base64-encoded 64-byte signatures,
+    # and extract 1..16 PEM PUBLIC KEY blocks to support zero-downtime key rotation.
     local raw_sig="$work_tmp/release.sig.bin"
-    python3 - "$sig_file" "$raw_sig" <<'PY' >>"$log_file" 2>&1 || return 1
-import base64, pathlib, sys
+    local pubkey_dir="$work_tmp/pubkeys"
+    rm -rf -- "$pubkey_dir"
+    mkdir -p "$pubkey_dir"
+    python3 - "$sig_file" "$raw_sig" "$pubkey" "$pubkey_dir" <<'PY' >>"$log_file" 2>&1 || return 1
+import base64, pathlib, re, sys
+
 raw = pathlib.Path(sys.argv[1]).read_bytes()
 if len(raw) == 64:
     sig_bytes = raw
@@ -825,8 +834,35 @@ else:
     if len(sig_bytes) != 64:
         raise SystemExit(f"Invalid Ed25519 signature length: {len(sig_bytes)} bytes")
 pathlib.Path(sys.argv[2]).write_bytes(sig_bytes)
+
+pem_text = pathlib.Path(sys.argv[3]).read_text(encoding="utf-8", errors="strict")
+blocks = re.findall(
+    r"-----BEGIN PUBLIC KEY-----\r?\n[\s\S]*?-----END PUBLIC KEY-----",
+    pem_text,
+)
+if not blocks:
+    raise SystemExit(f"No valid PEM PUBLIC KEY block found in {sys.argv[3]}")
+if len(blocks) > 16:
+    raise SystemExit(f"Refused release signing key bundle with {len(blocks)} keys (max 16): {sys.argv[3]}")
+out_dir = pathlib.Path(sys.argv[4])
+for idx, block in enumerate(blocks, start=1):
+    normalized = block.replace("\r\n", "\n").strip() + "\n"
+    (out_dir / f"key-{idx:02d}.pem").write_text(normalized, encoding="ascii")
 PY
-    openssl pkeyutl -verify -pubin -inkey "$pubkey" -rawin -in "$zip_path" -sigfile "$raw_sig" >>"$log_file" 2>&1
+
+    local key_part matched=false
+    for key_part in "$pubkey_dir"/key-*.pem; do
+        [[ -f $key_part ]] || continue
+        if openssl pkeyutl -verify -pubin -inkey "$key_part" -rawin -in "$zip_path" -sigfile "$raw_sig" >>"$log_file" 2>&1; then
+            matched=true
+            break
+        fi
+    done
+    if $matched; then
+        return 0
+    fi
+    printf 'ERROR: Detached Ed25519 release signature verification failed against all pinned public key(s) in %s.\n' "$pubkey" >>"$log_file"
+    return 1
 }
 
 validate_and_extract_release_zip() {

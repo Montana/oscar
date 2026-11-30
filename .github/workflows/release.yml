@@ -646,6 +646,9 @@ jobs:
               ubuntu/create-autoinstall-usb.ps1
               ubuntu/oscar-firstboot-wizard.sh
             )
+            if [ -f "dist/release/release-signing-pubkey.pem" ]; then
+              required_files+=(release-signing-pubkey.pem)
+            fi
             for expected in "${required_files[@]}"; do
               [ "$(grep -Fxc "${archive_root}/${expected}" "$listing")" -eq 1 ] || fail "Offline $profile bundle must contain exactly one $expected at its package root"
             done
@@ -706,6 +709,9 @@ jobs:
                 verify-bundle.sh
               if [ "$profile" = full ]; then
                 printf '%s\n' installers
+              fi
+              if [ -f "dist/release/release-signing-pubkey.pem" ]; then
+                printf '%s\n' release-signing-pubkey.pem
               fi
             } | LC_ALL=C sort > "$expected_top_level"
             find "$package_root" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort > "$actual_top_level"
@@ -872,16 +878,50 @@ jobs:
             printf '%s' "$OSCAR_RELEASE_SIGNING_PRIVATE_KEY" | tr -d '[:space:]' | base64 -d > "$key_file"
           fi
 
-          pub_file="${DIST_DIR}/release-signing-pubkey.pem"
-          openssl pkey -in "$key_file" -pubout -out "$pub_file"
-          chmod 644 "$pub_file"
+          derived_pub="$(mktemp "${RUNNER_TEMP}/oscar-derived-signing-pubkey.XXXXXX.pem")"
+          trap 'shred -u "$key_file" 2>/dev/null || rm -f "$key_file"; rm -f "$derived_pub"' EXIT
+          openssl pkey -in "$key_file" -pubout -out "$derived_pub"
 
+          pub_file="${DIST_DIR}/release-signing-pubkey.pem"
           if [ -f "dist/release/release-signing-pubkey.pem" ]; then
-            if ! cmp -s "dist/release/release-signing-pubkey.pem" "$pub_file"; then
-              echo "ERROR: OSCAR_RELEASE_SIGNING_PRIVATE_KEY does not match committed dist/release/release-signing-pubkey.pem" >&2
-              exit 1
-            fi
+            python3 - "dist/release/release-signing-pubkey.pem" "$derived_pub" <<'PY'
+          import pathlib, re, subprocess, sys, tempfile
+
+          bundle_path, derived_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          bundle_text = bundle_path.read_text(encoding="utf-8", errors="strict")
+          derived_norm = derived_path.read_text(encoding="utf-8", errors="strict").replace("\r\n", "\n").strip()
+
+          blocks = [
+              b.replace("\r\n", "\n").strip()
+              for b in re.findall(r"-----BEGIN PUBLIC KEY-----\r?\n[\s\S]*?-----END PUBLIC KEY-----", bundle_text)
+          ]
+          if not blocks:
+              raise SystemExit(f"ERROR: No valid PEM PUBLIC KEY block found in {bundle_path}")
+          if len(blocks) > 16:
+              raise SystemExit(f"ERROR: Too many PEM PUBLIC KEY blocks ({len(blocks)} > 16) in {bundle_path}")
+
+          with tempfile.TemporaryDirectory() as td:
+              for idx, block in enumerate(blocks, start=1):
+                  p = pathlib.Path(td) / f"k-{idx}.pem"
+                  p.write_text(block + "\n", encoding="ascii")
+                  res = subprocess.run(
+                      ["openssl", "pkey", "-pubin", "-in", str(p), "-noout", "-text"],
+                      capture_output=True, text=True, check=False,
+                  )
+                  if res.returncode != 0 or "ED25519" not in res.stdout:
+                      raise SystemExit(f"ERROR: Key #{idx} in {bundle_path} is not a valid Ed25519 public key")
+
+          if derived_norm not in blocks:
+              raise SystemExit(
+                  "ERROR: OSCAR_RELEASE_SIGNING_PRIVATE_KEY does not match any pinned public key in dist/release/release-signing-pubkey.pem"
+              )
+          print(f"Verified signing key matches 1 of {len(blocks)} pinned Ed25519 public key(s) in {bundle_path}.")
+          PY
+            cp -f "dist/release/release-signing-pubkey.pem" "$pub_file"
+          else
+            cp -f "$derived_pub" "$pub_file"
           fi
+          chmod 644 "$pub_file"
 
           sig_list=()
           shopt -s nullglob
@@ -892,7 +932,7 @@ jobs:
             [ -f "$target" ] || continue
             sig_path="${target}.sig"
             openssl pkeyutl -sign -inkey "$key_file" -rawin -in "$target" -out "$sig_path"
-            openssl pkeyutl -verify -pubin -inkey "$pub_file" -rawin -in "$target" -sigfile "$sig_path"
+            openssl pkeyutl -verify -pubin -inkey "$derived_pub" -rawin -in "$target" -sigfile "$sig_path"
             sig_list+=("$sig_path")
           done
           shopt -u nullglob

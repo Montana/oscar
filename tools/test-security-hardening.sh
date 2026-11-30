@@ -121,6 +121,63 @@ cp "$c4_zip.sig.raw" "$c4_zip.sig"
 run_verify_sig "$c4_zip" false "" || fail "Valid Ed25519 signature rejected with bundled release-signing-pubkey.pem"
 pass "Bundled root-level release-signing-pubkey.pem enforces Ed25519 signature verification"
 
+# 1c-2. Multi-key PEM bridge rotation (2-key bundle accepts key1 & key2, rejects key3; 0-key & >16-key rejected)
+openssl genpkey -algorithm ED25519 -out "$c4_dir/release-priv-2.pem" >/dev/null 2>&1
+openssl pkey -in "$c4_dir/release-priv-2.pem" -pubout -out "$c4_dir/release-pub-2.pem" >/dev/null 2>&1
+openssl genpkey -algorithm ED25519 -out "$c4_dir/release-priv-3.pem" >/dev/null 2>&1
+openssl pkeyutl -sign -inkey "$c4_dir/release-priv-2.pem" -rawin -in "$c4_zip" -out "$c4_zip.sig.key2"
+openssl pkeyutl -sign -inkey "$c4_dir/release-priv-3.pem" -rawin -in "$c4_zip" -out "$c4_zip.sig.key3"
+cat "$c4_deploy/release-signing-pubkey.pem" "$c4_dir/release-pub-2.pem" >"$c4_dir/bridge-pubkeys.pem"
+cp "$c4_dir/bridge-pubkeys.pem" "$c4_deploy/release-signing-pubkey.pem"
+
+cp "$c4_zip.sig.raw" "$c4_zip.sig"
+run_verify_sig "$c4_zip" false "" || fail "2-key bridge PEM rejected signature from key #1"
+cp "$c4_zip.sig.key2" "$c4_zip.sig"
+run_verify_sig "$c4_zip" false "" || fail "2-key bridge PEM rejected signature from key #2"
+cp "$c4_zip.sig.key3" "$c4_zip.sig"
+if run_verify_sig "$c4_zip" false "" >/dev/null 2>&1; then
+    fail "2-key bridge PEM accepted signature from untrusted key #3"
+fi
+printf 'not-a-pem-key\n' >"$c4_deploy/release-signing-pubkey.pem"
+cp "$c4_zip.sig.raw" "$c4_zip.sig"
+if run_verify_sig "$c4_zip" false "" >/dev/null 2>&1; then
+    fail "Empty/invalid PEM key bundle was accepted"
+fi
+: >"$c4_dir/too-many-keys.pem"
+for _i in $(seq 1 17); do
+    cat "$c4_dir/release-pub-2.pem" >>"$c4_dir/too-many-keys.pem"
+done
+cp "$c4_dir/too-many-keys.pem" "$c4_deploy/release-signing-pubkey.pem"
+cp "$c4_zip.sig.key2" "$c4_zip.sig"
+if run_verify_sig "$c4_zip" false "" >/dev/null 2>&1; then
+    fail "PEM key bundle exceeding 16 keys was accepted"
+fi
+pass "Multi-key PEM bridge rotation accepts pinned keys 1 & 2 and rejects key 3, 0-key, and >16-key bundles"
+
+# 1c-3. tools/init-release-signing-key.sh (refuses inside-git, initial, --rotate, refuses accidental overwrite)
+init_repo="$c4_dir/fake-repo"
+init_keys="$c4_dir/offline-keys"
+mkdir -p "$init_repo/tools" "$init_repo/dist/release"
+cp "$repo_root/tools/init-release-signing-key.sh" "$init_repo/tools/init-release-signing-key.sh"
+chmod +x "$init_repo/tools/init-release-signing-key.sh"
+if bash "$init_repo/tools/init-release-signing-key.sh" --out-dir "$init_repo/leaked-keys" >/dev/null 2>&1; then
+    fail "init-release-signing-key.sh allowed writing private key inside git checkout"
+fi
+bash "$init_repo/tools/init-release-signing-key.sh" --out-dir "$init_keys" --repo "ORNL/oscar" >/dev/null
+[[ -s "$init_repo/dist/release/release-signing-pubkey.pem" ]] || fail "init-release-signing-key.sh did not write pinned pubkey"
+priv_count=$(find "$init_keys" -maxdepth 1 -name 'oscar-release-signing-*.key.pem' | wc -l)
+[[ $priv_count -eq 1 ]] || fail "Expected 1 generated private key, found $priv_count"
+priv_perm=$(stat -c '%a' "$init_keys"/oscar-release-signing-*.key.pem)
+[[ $priv_perm == "600" ]] || fail "Generated private key permission was $priv_perm (expected 600)"
+if bash "$init_repo/tools/init-release-signing-key.sh" --out-dir "$init_keys" >/dev/null 2>&1; then
+    fail "init-release-signing-key.sh overwrote existing pubkey without --rotate or --force"
+fi
+sleep 1
+bash "$init_repo/tools/init-release-signing-key.sh" --out-dir "$init_keys" --rotate >/dev/null
+key_blocks=$(grep -c '^-----BEGIN PUBLIC KEY-----$' "$init_repo/dist/release/release-signing-pubkey.pem")
+[[ $key_blocks -eq 2 ]] || fail "Expected 2 PEM blocks after --rotate, found $key_blocks"
+pass "tools/init-release-signing-key.sh blocks in-repo keys, sets 0600, and appends cleanly with --rotate"
+
 # OSCAR_REQUIRE_SIGNED_UPDATES=true without pubkey MUST fail closed
 rm -f "$c4_deploy/release-signing-pubkey.pem"
 if run_verify_sig "$c4_zip" true "" >/dev/null 2>&1; then
@@ -128,8 +185,8 @@ if run_verify_sig "$c4_zip" true "" >/dev/null 2>&1; then
 fi
 pass "OSCAR_REQUIRE_SIGNED_UPDATES=true fails closed without pubkey"
 
-# 1d. release.yml Ed25519 signing step contract & YAML syntax
-python3 - "$repo_root/.github/workflows/release.yml" <<'PY' || fail "release.yml C-4 Ed25519 signing contract check failed"
+# 1d. release.yml Ed25519 signing step contract, multi-key bridge support & YAML syntax
+python3 - "$repo_root/.github/workflows/release.yml" "$repo_root/dist/release/oscar-update.ps1" <<'PY' || fail "release.yml / oscar-update.ps1 C-4 Ed25519 signing contract check failed"
 import sys, pathlib
 txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 for needle in (
@@ -137,9 +194,19 @@ for needle in (
     "OSCAR_RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.OSCAR_RELEASE_SIGNING_PRIVATE_KEY }}",
     "openssl pkeyutl -sign -inkey",
     "openssl pkeyutl -verify -pubin -inkey",
+    "derived_norm not in blocks",
+    "required_files+=(release-signing-pubkey.pem)",
     "${{ steps.sign_release.outputs.sig_files }}",
 ):
     assert needle in txt, f"Missing expected release.yml C-4 snippet: {needle}"
+ps1 = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+for needle in (
+    "-----BEGIN PUBLIC KEY-----",
+    "$pemMatches.Count -gt 16",
+    "UTF8Encoding($false)",
+    'key-{0:D2}.pem',
+):
+    assert needle in ps1, f"Missing expected oscar-update.ps1 multi-key snippet: {needle}"
 try:
     import yaml
     doc = yaml.safe_load(txt)
@@ -147,7 +214,7 @@ try:
 except ImportError:
     pass
 PY
-pass "release.yml automatic Ed25519 .sig signing step verified"
+pass "release.yml and oscar-update.ps1 multi-key Ed25519 signing contracts verified"
 
 # ------------------------------------------------------------------------------
 # 2. C-5: Symlink / TOCTOU resistance in update, sandbox, and USB backup bridges
