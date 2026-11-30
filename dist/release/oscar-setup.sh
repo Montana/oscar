@@ -745,6 +745,7 @@ assert_deployment_paths_safe() {
     for leaf in "$script_dir/.env" "$script_dir/secrets/oscar-admin-password.txt" \
         "$script_dir/secrets/oscar-db-password.txt" "$script_dir/secrets/postgres-bootstrap-password.txt" \
         "$script_dir/secrets/backup-key.txt" "$script_dir/secrets/release-signing-pubkey.pem" \
+        "$script_dir/release-signing-pubkey.pem" \
         "$script_dir/tls/server.crt" "$script_dir/tls/server.key"; do
         if [[ -e $leaf || -L $leaf ]]; then
             [[ -f $leaf && ! -L $leaf ]] || fail "Deployment credential file is unsafe: $leaf"
@@ -761,9 +762,14 @@ protect_deployment_files() {
     if [[ -f $script_dir/secrets/backup-key.txt && ! -L $script_dir/secrets/backup-key.txt ]]; then
         chmod 600 "$script_dir/secrets/backup-key.txt"
     fi
-    if [[ -f $script_dir/secrets/release-signing-pubkey.pem && ! -L $script_dir/secrets/release-signing-pubkey.pem ]]; then
-        chmod 644 "$script_dir/secrets/release-signing-pubkey.pem"
-    fi
+    for pub in "$script_dir/secrets/release-signing-pubkey.pem" "$script_dir/release-signing-pubkey.pem"; do
+        if [[ -f $pub && ! -L $pub ]]; then
+            if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+                chown 0:0 "$pub" 2>/dev/null || true
+            fi
+            chmod 644 "$pub"
+        fi
+    done
     chmod 600 "$script_dir/.env"
 }
 

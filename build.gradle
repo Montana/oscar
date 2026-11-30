@@ -330,6 +330,7 @@ distributions{
                 include 'ubuntu/netplan/01-single-nic-static.yaml.example'
                 include 'ubuntu/netplan/02-dual-nic-operator-and-sensor-vlan.yaml.example'
                 include 'validate-storage-archive.sh'
+                include 'release-signing-pubkey.pem'
                 include 'verify-bundle.ps1'
                 include 'verify-bundle.sh'
                 filesMatching('.env.example') {

@@ -732,6 +732,7 @@ resolve_signing_pubkey() {
     for cand in \
         "${OSCAR_RELEASE_SIGNING_PUBKEY:-}" \
         "$script_dir/secrets/release-signing-pubkey.pem" \
+        "$script_dir/release-signing-pubkey.pem" \
         "/etc/oscar/release-signing-pubkey.pem"; do
         [[ -n $cand ]] || continue
         if [[ -e $cand || -L $cand ]]; then

@@ -110,12 +110,44 @@ cp "$c4_zip.sig.b64" "$c4_zip.sig"
 run_verify_sig "$c4_zip" false "" || fail "Valid base64 Ed25519 signature was rejected"
 pass "Valid base64-encoded Ed25519 signature verified"
 
-# OSCAR_REQUIRE_SIGNED_UPDATES=true without pubkey MUST fail closed
+# Bundled root-level release-signing-pubkey.pem MUST also enforce Ed25519 verification
 rm -f "$c4_deploy/secrets/release-signing-pubkey.pem"
+openssl pkey -in "$c4_dir/release-priv.pem" -pubout -out "$c4_deploy/release-signing-pubkey.pem" >/dev/null 2>&1
+rm -f "$c4_zip.sig"
+if run_verify_sig "$c4_zip" false "" >/dev/null 2>&1; then
+    fail "Unsigned ZIP was accepted when bundled release-signing-pubkey.pem is present"
+fi
+cp "$c4_zip.sig.raw" "$c4_zip.sig"
+run_verify_sig "$c4_zip" false "" || fail "Valid Ed25519 signature rejected with bundled release-signing-pubkey.pem"
+pass "Bundled root-level release-signing-pubkey.pem enforces Ed25519 signature verification"
+
+# OSCAR_REQUIRE_SIGNED_UPDATES=true without pubkey MUST fail closed
+rm -f "$c4_deploy/release-signing-pubkey.pem"
 if run_verify_sig "$c4_zip" true "" >/dev/null 2>&1; then
     fail "OSCAR_REQUIRE_SIGNED_UPDATES=true did not fail closed when pubkey missing"
 fi
 pass "OSCAR_REQUIRE_SIGNED_UPDATES=true fails closed without pubkey"
+
+# 1d. release.yml Ed25519 signing step contract & YAML syntax
+python3 - "$repo_root/.github/workflows/release.yml" <<'PY' || fail "release.yml C-4 Ed25519 signing contract check failed"
+import sys, pathlib
+txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+for needle in (
+    "id: sign_release",
+    "OSCAR_RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.OSCAR_RELEASE_SIGNING_PRIVATE_KEY }}",
+    "openssl pkeyutl -sign -inkey",
+    "openssl pkeyutl -verify -pubin -inkey",
+    "${{ steps.sign_release.outputs.sig_files }}",
+):
+    assert needle in txt, f"Missing expected release.yml C-4 snippet: {needle}"
+try:
+    import yaml
+    doc = yaml.safe_load(txt)
+    assert isinstance(doc, dict) and "jobs" in doc
+except ImportError:
+    pass
+PY
+pass "release.yml automatic Ed25519 .sig signing step verified"
 
 # ------------------------------------------------------------------------------
 # 2. C-5: Symlink / TOCTOU resistance in update, sandbox, and USB backup bridges

@@ -487,6 +487,7 @@ function Resolve-ReleaseSigningPubKey {
         $candidates += $env:OSCAR_RELEASE_SIGNING_PUBKEY
     }
     $candidates += (Join-Path $ScriptRoot 'secrets\release-signing-pubkey.pem')
+    $candidates += (Join-Path $ScriptRoot 'release-signing-pubkey.pem')
     $candidates += (Join-Path $env:ProgramData 'OSCAR\release-signing-pubkey.pem')
     foreach ($cand in $candidates) {
         if (-not (Test-Path -LiteralPath $cand)) { continue }

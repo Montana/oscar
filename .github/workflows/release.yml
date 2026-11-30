@@ -845,6 +845,72 @@ jobs:
           } > "${DIST_DIR}/OSCAR-${RELEASE_VERSION}-SHA256SUMS.txt"
           cat "${DIST_DIR}/OSCAR-${RELEASE_VERSION}-SHA256SUMS.txt"
 
+      - name: Sign release archives with Ed25519 (when OSCAR_RELEASE_SIGNING_PRIVATE_KEY is configured)
+        id: sign_release
+        env:
+          OSCAR_RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.OSCAR_RELEASE_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OSCAR_RELEASE_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "OSCAR_RELEASE_SIGNING_PRIVATE_KEY secret is not configured; skipping detached Ed25519 .sig generation."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "sig_files<<EOF"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          key_file="$(mktemp "${RUNNER_TEMP}/oscar-release-signing-key.XXXXXX.pem")"
+          chmod 600 "$key_file"
+          trap 'shred -u "$key_file" 2>/dev/null || rm -f "$key_file"' EXIT
+
+          # Accept either raw PKCS#8 PEM or Base64-encoded PEM from repository/environment secrets.
+          if printf '%s' "$OSCAR_RELEASE_SIGNING_PRIVATE_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+            printf '%s\n' "$OSCAR_RELEASE_SIGNING_PRIVATE_KEY" > "$key_file"
+          else
+            printf '%s' "$OSCAR_RELEASE_SIGNING_PRIVATE_KEY" | tr -d '[:space:]' | base64 -d > "$key_file"
+          fi
+
+          pub_file="${DIST_DIR}/release-signing-pubkey.pem"
+          openssl pkey -in "$key_file" -pubout -out "$pub_file"
+          chmod 644 "$pub_file"
+
+          if [ -f "dist/release/release-signing-pubkey.pem" ]; then
+            if ! cmp -s "dist/release/release-signing-pubkey.pem" "$pub_file"; then
+              echo "ERROR: OSCAR_RELEASE_SIGNING_PRIVATE_KEY does not match committed dist/release/release-signing-pubkey.pem" >&2
+              exit 1
+            fi
+          fi
+
+          sig_list=()
+          shopt -s nullglob
+          for target in \
+            "${DIST_DIR}"/oscar-*.zip \
+            build/offline/oscar-*-offline-*.zip \
+            "${DIST_DIR}/OSCAR-${RELEASE_VERSION}-SHA256SUMS.txt"; do
+            [ -f "$target" ] || continue
+            sig_path="${target}.sig"
+            openssl pkeyutl -sign -inkey "$key_file" -rawin -in "$target" -out "$sig_path"
+            openssl pkeyutl -verify -pubin -inkey "$pub_file" -rawin -in "$target" -sigfile "$sig_path"
+            sig_list+=("$sig_path")
+          done
+          shopt -u nullglob
+
+          if [ "${#sig_list[@]}" -eq 0 ]; then
+            echo "ERROR: No release archives found to sign." >&2
+            exit 1
+          fi
+          sig_list+=("$pub_file")
+
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "sig_files<<EOF"
+            printf '%s\n' "${sig_list[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "Signed and verified $(( ${#sig_list[@]} - 1 )) release artifacts with Ed25519."
+
       - name: Detect pre-release channel for GitHub Release publishing
         id: release_channel
         run: |
@@ -875,3 +941,4 @@ jobs:
             ${{ env.DOCS_DIR }}/OSCAR-*-Administrator-Operator-Manual-*.pdf
             build/offline/oscar-*-offline-*.zip
             build/offline/oscar-*-offline-*.zip.sha256
+            ${{ steps.sign_release.outputs.sig_files }}
