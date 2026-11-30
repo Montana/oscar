@@ -1953,8 +1953,8 @@ public static class OscarLongPathTestHelper {
                 $sw = New-Object System.IO.StreamWriter($e.Open())
                 try { $sw.Write('ok') } finally { $sw.Dispose() }
             } finally { $za.Dispose() }
-            $expandedRoot = Expand-ValidatedReleaseZip -ZipPath $validZip -DestinationDir $validOut
-            Assert-True (Test-Path -LiteralPath (Join-Path $expandedRoot 'hello.txt')) 'Expand-ValidatedReleaseZip failed to extract valid POSIX regular file.'
+            Expand-ValidatedReleaseZip -ZipPath $validZip -DestinationDir $validOut
+            Assert-True (Test-Path -LiteralPath (Join-Path $validOut 'oscar-4.0.2\hello.txt')) 'Expand-ValidatedReleaseZip failed to extract valid POSIX regular file.'
 
             $symZip = Join-Path $zipTestRoot 'symlink-posix.zip'
             $symOut = Join-Path $zipTestRoot 'symlink-out'
