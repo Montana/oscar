@@ -1935,6 +1935,40 @@ public static class OscarLongPathTestHelper {
             Assert-True (-not (Test-SemVerGreater -A '4.0.0-dev.1' -B '4.0.0')) 'Test-SemVerGreater must not treat 4.0.0-dev.1 as newer than GA 4.0.0.'
             Assert-True ((Assert-ChannelArg 'stable') -ceq 'stable') 'Assert-ChannelArg failed for stable.'
             Assert-True ((Assert-ChannelArg 'dev') -ceq 'dev') 'Assert-ChannelArg failed for dev.'
+
+            # Verify Expand-ValidatedReleaseZip handles signed negative Int32 POSIX ExternalAttributes
+            # (e.g. 0o100644 << 16 = 0x81A40000 = -2119958528 on Linux-built Gradle release ZIPs)
+            # without overflowing [uint32] in Windows PowerShell 5.1, while still rejecting POSIX symlinks.
+            Add-Type -AssemblyName System.IO.Compression -ErrorAction SilentlyContinue
+            Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+            $zipTestRoot = Join-Path $temporaryRoot 'update-zip-test'
+            New-Item -ItemType Directory -Path $zipTestRoot -Force | Out-Null
+            $validZip = Join-Path $zipTestRoot 'valid-posix.zip'
+            $validOut = Join-Path $zipTestRoot 'valid-out'
+            $za = [System.IO.Compression.ZipFile]::Open($validZip, [System.IO.Compression.ZipArchiveMode]::Create)
+            try {
+                $e = $za.CreateEntry('oscar-4.0.2/hello.txt')
+                # 0o100644 << 16 = 0x81A40000 = -2119958528 (signed Int32)
+                $e.ExternalAttributes = [int](-2119958528)
+                $sw = New-Object System.IO.StreamWriter($e.Open())
+                try { $sw.Write('ok') } finally { $sw.Dispose() }
+            } finally { $za.Dispose() }
+            Expand-ValidatedReleaseZip -ZipPath $validZip -DestinationDir $validOut
+            Assert-True (Test-Path -LiteralPath (Join-Path $validOut 'oscar-4.0.2\hello.txt')) 'Expand-ValidatedReleaseZip failed to extract valid POSIX regular file.'
+
+            $symZip = Join-Path $zipTestRoot 'symlink-posix.zip'
+            $symOut = Join-Path $zipTestRoot 'symlink-out'
+            $za = [System.IO.Compression.ZipFile]::Open($symZip, [System.IO.Compression.ZipArchiveMode]::Create)
+            try {
+                $e = $za.CreateEntry('oscar-4.0.2/evil-link')
+                # 0o120777 << 16 = 0xA1FF0000 = -1577123840 (signed Int32)
+                $e.ExternalAttributes = [int](-1577123840)
+                $sw = New-Object System.IO.StreamWriter($e.Open())
+                try { $sw.Write('/etc/passwd') } finally { $sw.Dispose() }
+            } finally { $za.Dispose() }
+            $symRejected = $false
+            try { Expand-ValidatedReleaseZip -ZipPath $symZip -DestinationDir $symOut | Out-Null } catch { $symRejected = $_.Exception.Message.Contains('symbolic link') }
+            Assert-True $symRejected 'Expand-ValidatedReleaseZip must reject POSIX symlink entries (0xA000).'
         } finally {
             Remove-Item Env:OSCAR_UPDATE_TEST_MODE -ErrorAction SilentlyContinue
         }
