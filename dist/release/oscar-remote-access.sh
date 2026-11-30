@@ -68,10 +68,10 @@ run_tunnel_compose() {
     [[ -n $login_url ]] || login_url="https://vpn.$domain"
 
     install -d -m 0700 "$state_dir"
-    chown 10002:10002 "$state_dir" 2>/dev/null || chmod 0777 "$state_dir" 2>/dev/null || true
+    chown 10002:10002 "$state_dir" 2>/dev/null || chmod 0700 "$state_dir" 2>/dev/null || true
     if [[ ! -f $key_file ]]; then
         : >"$key_file"
-        chown 10002:10002 "$key_file" 2>/dev/null || chmod 0644 "$key_file" 2>/dev/null || true
+        chown 10002:10002 "$key_file" 2>/dev/null || true
         chmod 0400 "$key_file" 2>/dev/null || true
     fi
 
@@ -182,12 +182,12 @@ case "$subcommand" in
 
         # Reset prior node state on fresh enrollment so the new pre-auth key registers cleanly.
         rm -rf -- "$state_dir/node" "$state_dir/tailscaled.state"
-        chown 10002:10002 "$state_dir" 2>/dev/null || chmod 0777 "$state_dir" 2>/dev/null || true
+        chown 10002:10002 "$state_dir" 2>/dev/null || chmod 0700 "$state_dir" 2>/dev/null || true
 
         umask 0077
         tr -d '\r\n ' <"$src_key_file" >"$key_dest.tmp"
         [[ -s $key_dest.tmp ]] || { rm -f "$key_dest.tmp"; fail "Auth key file contained only whitespace."; }
-        chown 10002:10002 "$key_dest.tmp" 2>/dev/null || chmod 0644 "$key_dest.tmp"
+        chown 10002:10002 "$key_dest.tmp" 2>/dev/null || true
         chmod 0400 "$key_dest.tmp" 2>/dev/null || true
         mv -f "$key_dest.tmp" "$key_dest"
 
@@ -231,11 +231,11 @@ EOF
 
         rm -rf -- "$state_dir/node" "$state_dir/tailscaled.state"
         install -d -m 0700 "$state_dir"
-        chown 10002:10002 "$state_dir" 2>/dev/null || chmod 0777 "$state_dir" 2>/dev/null || true
+        chown 10002:10002 "$state_dir" 2>/dev/null || chmod 0700 "$state_dir" 2>/dev/null || true
 
         umask 0077
         tr -d '\r\n ' <"$src_key_file" >"$key_dest.tmp"
-        chown 10002:10002 "$key_dest.tmp" 2>/dev/null || chmod 0644 "$key_dest.tmp"
+        chown 10002:10002 "$key_dest.tmp" 2>/dev/null || true
         chmod 0400 "$key_dest.tmp" 2>/dev/null || true
         mv -f "$key_dest.tmp" "$key_dest"
 
