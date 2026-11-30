@@ -1948,7 +1948,8 @@ public static class OscarLongPathTestHelper {
             $za = [System.IO.Compression.ZipFile]::Open($validZip, [System.IO.Compression.ZipArchiveMode]::Create)
             try {
                 $e = $za.CreateEntry('oscar-4.0.2/hello.txt')
-                $e.ExternalAttributes = [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]0x81A40000), 0)
+                # 0o100644 << 16 = 0x81A40000 = -2119958528 (signed Int32)
+                $e.ExternalAttributes = [int](-2119958528)
                 $sw = New-Object System.IO.StreamWriter($e.Open())
                 try { $sw.Write('ok') } finally { $sw.Dispose() }
             } finally { $za.Dispose() }
@@ -1960,7 +1961,8 @@ public static class OscarLongPathTestHelper {
             $za = [System.IO.Compression.ZipFile]::Open($symZip, [System.IO.Compression.ZipArchiveMode]::Create)
             try {
                 $e = $za.CreateEntry('oscar-4.0.2/evil-link')
-                $e.ExternalAttributes = [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]0xA1FF0000), 0)
+                # 0o120777 << 16 = 0xA1FF0000 = -1577123840 (signed Int32)
+                $e.ExternalAttributes = [int](-1577123840)
                 $sw = New-Object System.IO.StreamWriter($e.Open())
                 try { $sw.Write('/etc/passwd') } finally { $sw.Dispose() }
             } finally { $za.Dispose() }
