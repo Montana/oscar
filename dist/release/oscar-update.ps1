@@ -420,19 +420,317 @@ function Resolve-SiblingTargetDir {
     return $candidate
 }
 
+function Protect-OscarSecretPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [ValidateSet('None', 'RX', 'F')][string]$DockerUsersAccess = 'None'
+    )
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $isDir = Test-Path -LiteralPath $Path -PathType Container
+    $inherit = if ($isDir) { '(OI)(CI)' } else { '' }
+    $grants = @(
+        $Path,
+        '/inheritance:r',
+        '/grant:r',
+        "*S-1-5-18:${inherit}F",
+        "*S-1-5-32-544:${inherit}F"
+    )
+    try {
+        $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $curSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $grants += "*${curSid}:${inherit}F"
+        }
+    } catch {}
+    if ($DockerUsersAccess -ne 'None') {
+        $prevNet = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try {
+            & net.exe localgroup docker-users *> $null
+            if ($LASTEXITCODE -eq 0) {
+                $grants += "docker-users:${inherit}${DockerUsersAccess}"
+            }
+        } catch {} finally { $ErrorActionPreference = $prevNet }
+    }
+    $grants += '/Q'
+    $prevAcl = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try {
+        & icacls.exe @grants *> $null
+        if ($LASTEXITCODE -ne 0) {
+            throw "icacls.exe failed protecting $Path (exit $LASTEXITCODE)."
+        }
+    } finally { $ErrorActionPreference = $prevAcl }
+}
+
+function Test-ValidSha256Hex {
+    param([string]$Value)
+    return [bool]((-not [string]::IsNullOrWhiteSpace($Value)) -and ($Value.Trim() -match '^[0-9a-fA-F]{64}$'))
+}
+
+function Test-SignedUpdatesRequired {
+    $raw = $env:OSCAR_REQUIRE_SIGNED_UPDATES
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        $raw = Get-EnvFileValue -Key 'OSCAR_REQUIRE_SIGNED_UPDATES' -DefaultValue 'false'
+    }
+    switch ($raw.Trim().ToLowerInvariant()) {
+        '1' { return $true }
+        'true' { return $true }
+        'yes' { return $true }
+        'required' { return $true }
+        default { return $false }
+    }
+}
+
+function Resolve-ReleaseSigningPubKey {
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($env:OSCAR_RELEASE_SIGNING_PUBKEY)) {
+        $candidates += $env:OSCAR_RELEASE_SIGNING_PUBKEY
+    }
+    $candidates += (Join-Path $ScriptRoot 'secrets\release-signing-pubkey.pem')
+    $candidates += (Join-Path $env:ProgramData 'OSCAR\release-signing-pubkey.pem')
+    foreach ($cand in $candidates) {
+        if (-not (Test-Path -LiteralPath $cand)) { continue }
+        $item = Get-Item -LiteralPath $cand -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Release signing public key must be a regular non-reparse file: $cand"
+        }
+        return $item.FullName
+    }
+    return ''
+}
+
+function Assert-ReleaseSignature {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$WorkTmp,
+        [string]$DownloadUrl = ''
+    )
+    $required = Test-SignedUpdatesRequired
+    $pubKey = Resolve-ReleaseSigningPubKey
+    if ([string]::IsNullOrWhiteSpace($pubKey)) {
+        if ($required) {
+            throw 'OSCAR_REQUIRE_SIGNED_UPDATES=true is set, but no release signing public key was found at secrets\release-signing-pubkey.pem or %ProgramData%\OSCAR\release-signing-pubkey.pem.'
+        }
+        return
+    }
+
+    $sigPath = ''
+    $sigKind = ''
+    foreach ($pair in @(@{ Ext = '.sig'; Kind = 'ed25519' }, @{ Ext = '.minisig'; Kind = 'minisign' })) {
+        $candSig = "$ZipPath$($pair.Ext)"
+        if (Test-Path -LiteralPath $candSig) {
+            $sigItem = Get-Item -LiteralPath $candSig -Force
+            if ($sigItem.PSIsContainer -or (($sigItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                throw "Refused unsafe release signature path: $candSig"
+            }
+            $sigPath = $sigItem.FullName
+            $sigKind = $pair.Kind
+            break
+        }
+    }
+    if (-not $sigPath -and -not [string]::IsNullOrWhiteSpace($DownloadUrl)) {
+        $curlExe = Join-Path $env:SystemRoot 'System32\curl.exe'
+        foreach ($pair in @(@{ Ext = '.sig'; Kind = 'ed25519' }, @{ Ext = '.minisig'; Kind = 'minisign' })) {
+            $dlSig = Join-Path $WorkTmp ("release.zip" + $pair.Ext)
+            $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            try {
+                if (Test-Path -LiteralPath $curlExe) {
+                    & $curlExe -fsSL --connect-timeout 8 --max-time 15 -A 'OSCAR-SystemUpdater/4.0' -o $dlSig "$DownloadUrl$($pair.Ext)" *> $null
+                    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $dlSig) -and (Get-Item -LiteralPath $dlSig).Length -gt 0) {
+                        $sigPath = $dlSig
+                        $sigKind = $pair.Kind
+                        break
+                    }
+                } else {
+                    Invoke-WebRequest -UseBasicParsing -Uri "$DownloadUrl$($pair.Ext)" -OutFile $dlSig -Headers @{ 'User-Agent' = 'OSCAR-SystemUpdater/4.0' } -TimeoutSec 15 -ErrorAction Stop
+                    if ((Test-Path -LiteralPath $dlSig) -and (Get-Item -LiteralPath $dlSig).Length -gt 0) {
+                        $sigPath = $dlSig
+                        $sigKind = $pair.Kind
+                        break
+                    }
+                }
+            } catch {} finally { $ErrorActionPreference = $prev }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($sigPath)) {
+        throw "Missing detached release signature (.sig or .minisig) required by $pubKey."
+    }
+
+    $pubFirstLine = (Get-Content -LiteralPath $pubKey -TotalCount 1 -ErrorAction SilentlyContinue)
+    if ($sigKind -eq 'minisign' -or ($pubFirstLine -and $pubFirstLine.StartsWith('untrusted comment:'))) {
+        $minisignCmd = Get-Command 'minisign' -ErrorAction SilentlyContinue
+        if (-not $minisignCmd) {
+            throw "minisign is required to verify detached release signature $sigPath."
+        }
+        $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try {
+            & $minisignCmd.Source -V -p $pubKey -m $ZipPath -x $sigPath *> $null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Detached minisign release signature verification failed for $ZipPath."
+            }
+        } finally { $ErrorActionPreference = $prev }
+        return
+    }
+
+    # Normalize raw 64-byte Ed25519 signature or Base64-encoded 64-byte signature.
+    $sigRaw = [IO.File]::ReadAllBytes($sigPath)
+    if ($sigRaw.Length -ne 64) {
+        $sigText = [Text.Encoding]::ASCII.GetString($sigRaw).Trim()
+        $sigRaw = [Convert]::FromBase64String($sigText)
+        if ($sigRaw.Length -ne 64) {
+            throw "Invalid Ed25519 signature length ($($sigRaw.Length) bytes; expected 64)."
+        }
+    }
+    $verifyDir = Join-Path $WorkTmp 'sig-verify'
+    New-Item -ItemType Directory -Path $verifyDir -Force | Out-Null
+    Protect-OscarSecretPath -Path $verifyDir -DockerUsersAccess 'RX'
+    $rawSigFile = Join-Path $verifyDir 'release.sig.bin'
+    $pubCopy = Join-Path $verifyDir 'pubkey.pem'
+    [IO.File]::WriteAllBytes($rawSigFile, $sigRaw)
+    Copy-Item -LiteralPath $pubKey -Destination $pubCopy -Force
+
+    $opensslCmd = Get-Command 'openssl' -ErrorAction SilentlyContinue
+    if ($opensslCmd) {
+        $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try {
+            & $opensslCmd.Source pkeyutl -verify -pubin -inkey $pubCopy -rawin -in $ZipPath -sigfile $rawSigFile *> $null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Detached Ed25519 release signature verification failed for $ZipPath."
+            }
+            return
+        } finally { $ErrorActionPreference = $prev }
+    }
+
+    $ver = Get-OscarVersion
+    $zipDir = Split-Path -Parent $ZipPath
+    $zipLeaf = Split-Path -Leaf $ZipPath
+    Protect-OscarSecretPath -Path $zipDir -DockerUsersAccess 'RX'
+    $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try {
+        & docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges `
+            --tmpfs /tmp:rw,noexec,nosuid,nodev --workdir / --user 10001:10001 `
+            -v "${verifyDir}:/verify:ro" -v "${zipDir}:/bundle:ro" `
+            --entrypoint openssl "oscar:$ver" `
+            pkeyutl -verify -pubin -inkey /verify/pubkey.pem -rawin -in "/bundle/$zipLeaf" -sigfile /verify/release.sig.bin *> $null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Detached Ed25519 release signature verification failed for $ZipPath."
+        }
+    } finally { $ErrorActionPreference = $prev }
+}
+
+function Expand-ValidatedReleaseZip {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$DestinationDir
+    )
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    New-Item -ItemType Directory -Path $DestinationDir -Force | Out-Null
+    $dstRoot = [IO.Path]::GetFullPath($DestinationDir).TrimEnd('\', '/')
+    $dstPrefix = $dstRoot + [IO.Path]::DirectorySeparatorChar
+    $maxEntries = 100000
+    $maxTotalBytes = [int64]8 * 1024 * 1024 * 1024
+
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        if ($zip.Entries.Count -eq 0 -or $zip.Entries.Count -gt $maxEntries) {
+            throw "Rejected release archive with invalid entry count ($($zip.Entries.Count))."
+        }
+        $totalBytes = [int64]0
+        $topRoots = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+
+        # Pass 1: strictly pre-validate EVERY archive entry before creating any files.
+        foreach ($entry in $zip.Entries) {
+            $rawName = [string]$entry.FullName
+            if ([string]::IsNullOrEmpty($rawName) -or $rawName.IndexOf([char]0) -ge 0) {
+                throw "Rejected archive entry with empty or NUL name."
+            }
+            if ($rawName.StartsWith('/') -or $rawName.StartsWith('\') -or $rawName -match '^[A-Za-z]:') {
+                throw "Rejected absolute or drive-qualified path in release zip: $rawName"
+            }
+            $norm = $rawName -replace '\\', '/'
+            $segments = @($norm.Split('/', [StringSplitOptions]::RemoveEmptyEntries))
+            if ($segments.Count -eq 0) {
+                throw "Rejected empty path entry in release zip: $rawName"
+            }
+            foreach ($seg in $segments) {
+                if ($seg -eq '.' -or $seg -eq '..' -or $seg -match '^[A-Za-z]:') {
+                    throw "Rejected Zip-Slip path traversal entry in release zip: $rawName"
+                }
+            }
+            $unixMode = ([uint32]$entry.ExternalAttributes) -shr 16
+            $unixType = $unixMode -band 0xF000
+            if ($unixType -ne 0 -and $unixType -ne 0x8000 -and $unixType -ne 0x4000) {
+                throw "Rejected symbolic link or special file entry in release zip: $rawName"
+            }
+            [void]$topRoots.Add($segments[0])
+            $relOsPath = $segments -join [IO.Path]::DirectorySeparatorChar
+            $targetFull = [IO.Path]::GetFullPath((Join-Path $dstRoot $relOsPath))
+            if (-not $targetFull.StartsWith($dstPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Rejected Zip-Slip traversal entry escaping staging directory: $rawName"
+            }
+            $totalBytes += [Math]::Max([int64]0, [int64]$entry.Length)
+            if ($totalBytes -gt $maxTotalBytes) {
+                throw 'Rejected release archive exceeding 8 GiB uncompressed safety ceiling.'
+            }
+        }
+
+        if ($topRoots.Count -ne 1) {
+            throw 'OSCAR release archive must expand to a single top-level directory.'
+        }
+
+        # Pass 2: extract validated entries safely.
+        foreach ($entry in $zip.Entries) {
+            $norm = ([string]$entry.FullName) -replace '\\', '/'
+            $segments = @($norm.Split('/', [StringSplitOptions]::RemoveEmptyEntries))
+            $relOsPath = $segments -join [IO.Path]::DirectorySeparatorChar
+            $targetFull = [IO.Path]::GetFullPath((Join-Path $dstRoot $relOsPath))
+            if ($norm.EndsWith('/')) {
+                New-Item -ItemType Directory -Path $targetFull -Force | Out-Null
+                continue
+            }
+            $parentDir = Split-Path -Parent $targetFull
+            if (-not (Test-Path -LiteralPath $parentDir)) {
+                New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+            }
+            $parentItem = Get-Item -LiteralPath $parentDir -Force
+            if (($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refused reparse point parent directory during extraction: $parentDir"
+            }
+            $inStream = $entry.Open()
+            try {
+                $outStream = [IO.File]::Open($targetFull, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                try {
+                    $inStream.CopyTo($outStream)
+                } finally {
+                    $outStream.Dispose()
+                }
+            } finally {
+                $inStream.Dispose()
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
 function Copy-DeploymentStateToTarget {
     param([string]$SrcDir, [string]$DstDir)
     $srcEnv = Join-Path $SrcDir '.env'
     if (-not (Test-Path -LiteralPath $srcEnv)) {
         throw "Active release directory $SrcDir is missing .env (run init before upgrading)."
     }
-    Copy-Item -LiteralPath $srcEnv -Destination (Join-Path $DstDir '.env') -Force
+    $dstEnv = Join-Path $DstDir '.env'
+    Copy-Item -LiteralPath $srcEnv -Destination $dstEnv -Force
+    Protect-OscarSecretPath -Path $dstEnv -DockerUsersAccess 'None'
     foreach ($sub in @('secrets', 'tls')) {
         $s = Join-Path $SrcDir $sub
         $d = Join-Path $DstDir $sub
         if (Test-Path -LiteralPath $s) {
             New-Item -ItemType Directory -Path $d -Force | Out-Null
+            Protect-OscarSecretPath -Path $d -DockerUsersAccess 'RX'
             Copy-Item -Path (Join-Path $s '*') -Destination $d -Force -ErrorAction SilentlyContinue
+            Protect-OscarSecretPath -Path $d -DockerUsersAccess 'RX'
         }
     }
     foreach ($receipt in @('.oscar-init-state')) {
@@ -479,7 +777,9 @@ function Invoke-SystemUpgrade {
 
     $workTmp = Join-Path $env:TEMP "oscar-update-$([Guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory -Path $workTmp -Force | Out-Null
+    Protect-OscarSecretPath -Path $workTmp -DockerUsersAccess 'None'
     $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $dlUrl = ''
 
     try {
         if (-not $ZipSource) {
@@ -497,11 +797,28 @@ function Invoke-SystemUpgrade {
                 $shaTxt = if ($shaResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($shaResp.Content) } else { [string]$shaResp.Content }
                 if ($shaTxt -match '\b([0-9a-fA-F]{64})\b') { $ExpectedSha = $Matches[1].ToLowerInvariant() }
             }
-            if (-not $ExpectedSha) {
-                throw "Could not retrieve SHA-256 checksum for oscar-$TargetVer.zip."
+            if (-not (Test-ValidSha256Hex $ExpectedSha)) {
+                throw "Could not retrieve a valid 64-character SHA-256 checksum for oscar-$TargetVer.zip."
             }
         } else {
             if (-not (Test-Path -LiteralPath $ZipSource)) { throw "Bundle zip file not found: $ZipSource" }
+            $zipItem = Get-Item -LiteralPath $ZipSource -Force
+            if ($zipItem.PSIsContainer -or (($zipItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                throw "Refused unsafe release bundle path: $ZipSource"
+            }
+            # C-4: Require valid 64-hex SHA-256 on ALL staged updates (never allow blank expectedSha256).
+            if ([string]::IsNullOrWhiteSpace($ExpectedSha) -and ($JobAction -ne 'upgrade-staged') -and (Test-Path -LiteralPath "$ZipSource.sha256")) {
+                $sidecarItem = Get-Item -LiteralPath "$ZipSource.sha256" -Force
+                if (-not $sidecarItem.PSIsContainer -and (($sidecarItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                    $sidecarTxt = [IO.File]::ReadAllText($sidecarItem.FullName)
+                    if ($sidecarTxt -match '\b([0-9a-fA-F]{64})\b') { $ExpectedSha = $Matches[1].ToLowerInvariant() }
+                }
+            }
+            if (-not (Test-ValidSha256Hex $ExpectedSha)) {
+                if (($JobAction -eq 'upgrade-staged') -or ($env:OSCAR_UPDATE_ALLOW_UNVERIFIED_CLI_ZIP -ne '1')) {
+                    throw 'Rejected update bundle: a valid 64-character hexadecimal expectedSha256 is required before extraction.'
+                }
+            }
             if (-not $TargetVer) {
                 if ([System.IO.Path]::GetFileName($ZipSource) -match '^oscar-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)') {
                     $TargetVer = $Matches[1]
@@ -546,13 +863,15 @@ function Invoke-SystemUpgrade {
 
         Write-BridgeStatusJson -State 'RUNNING' -Stage 'VERIFYING_SHA256' -Pct 52 -TargetVer $TargetVer -ReqId $ReqId -JobAction $JobAction -Message "Verifying SHA-256 cryptographic digest of oscar-$TargetVer.zip..."
         $actualSha = (Get-FileHash -LiteralPath $ZipSource -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($ExpectedSha -and ($ExpectedSha.ToLowerInvariant() -ne $actualSha)) {
-            throw "SHA-256 mismatch on $ZipSource (expected $ExpectedSha, computed $actualSha)."
+        if ((-not (Test-ValidSha256Hex $ExpectedSha)) -or ($ExpectedSha.Trim().ToLowerInvariant() -cne $actualSha)) {
+            throw "SHA-256 verification failed on $ZipSource (expected $ExpectedSha, computed $actualSha)."
         }
+
+        Assert-ReleaseSignature -ZipPath $ZipSource -WorkTmp $workTmp -DownloadUrl $dlUrl
 
         Write-BridgeStatusJson -State 'RUNNING' -Stage 'EXTRACTING' -Pct 64 -TargetVer $TargetVer -ReqId $ReqId -JobAction $JobAction -Message 'Extracting verified release into clean sibling directory...'
         $expandDir = Join-Path $workTmp 'expanded'
-        Expand-Archive -LiteralPath $ZipSource -DestinationPath $expandDir -Force
+        Expand-ValidatedReleaseZip -ZipPath $ZipSource -DestinationDir $expandDir
         $topDirs = @(Get-ChildItem -LiteralPath $expandDir -Directory)
         if ($topDirs.Count -ne 1) {
             throw 'OSCAR release archive did not expand to a single top-level directory.'
@@ -683,17 +1002,45 @@ function Invoke-PollBridge {
         if ($reqAction -eq 'upgrade-github') {
             Invoke-SystemUpgrade -TargetVer $targetVer -ExpectedSha $expectedSha -CreateBackupFirst $backupFirst -ReqId $reqId -JobAction $reqAction
         } elseif ($reqAction -eq 'upgrade-staged') {
-            $bundleLeaf = [System.IO.Path]::GetFileName([string]$req.bundleFileName)
-            $tmpStaged = Join-Path $env:TEMP "oscar-staged-$([Guid]::NewGuid().ToString('N'))-$bundleLeaf"
+            $rawBundleName = if ($null -ne $req.PSObject.Properties['bundleFileName']) { [string]$req.bundleFileName } else { '' }
+            if ([string]::IsNullOrWhiteSpace($rawBundleName) -or ($rawBundleName -cnotmatch '^oscar-[0-9A-Za-z._-]+\.zip$') -or $rawBundleName.Contains('..')) {
+                Write-BridgeStatusJson -State 'FAILED' -Stage 'FAILED' -Pct 0 -TargetVer $targetVer -ReqId $reqId -JobAction $reqAction -Message 'Rejected invalid staged bundle filename.'
+                throw "Rejected invalid staged bundle filename: $rawBundleName"
+            }
+            if (-not (Test-ValidSha256Hex $expectedSha)) {
+                Write-BridgeStatusJson -State 'FAILED' -Stage 'FAILED' -Pct 0 -TargetVer $targetVer -ReqId $reqId -JobAction $reqAction -Message 'Staged update rejected: a valid 64-character SHA-256 expectedSha256 is required.'
+                throw 'Staged update rejected: a valid 64-character hexadecimal expectedSha256 is required.'
+            }
+            $bundleLeaf = $rawBundleName
+            $stagedTmpDir = Join-Path $env:TEMP "oscar-staged-$([Guid]::NewGuid().ToString('N'))"
+            New-Item -ItemType Directory -Path $stagedTmpDir -Force | Out-Null
+            Protect-OscarSecretPath -Path $stagedTmpDir -DockerUsersAccess 'F'
+            $tmpStaged = Join-Path $stagedTmpDir $bundleLeaf
             try {
                 $ver = Get-OscarVersion
-                & docker run --rm --network none -v oscar_oscar_state:/var/lib/oscar:ro -v "$($env:TEMP):/hosttmp" --entrypoint sh "oscar:$ver" -c "cp -f '/var/lib/oscar/.moduledata/update-control/staged/$bundleLeaf' '/hosttmp/$(Split-Path -Leaf $tmpStaged)'"
-                if (-not (Test-Path -LiteralPath $tmpStaged)) {
+                $copyScript = @'
+set -eu
+bundle_leaf="$1"
+src="/var/lib/oscar/.moduledata/update-control/staged/${bundle_leaf}"
+[ -f "$src" ] && [ ! -L "$src" ] || exit 1
+cp -- "$src" "/hosttmp/${bundle_leaf}"
+for ext in sig minisig; do
+    if [ -f "${src}.${ext}" ] && [ ! -L "${src}.${ext}" ]; then
+        cp -- "${src}.${ext}" "/hosttmp/${bundle_leaf}.${ext}"
+    fi
+done
+'@ -replace "`r`n", "`n"
+                & docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --user 10001:10001 `
+                    -v oscar_oscar_state:/var/lib/oscar:ro -v "${stagedTmpDir}:/hosttmp" `
+                    --entrypoint sh "oscar:$ver" -c $copyScript -- $bundleLeaf
+                if ($LASTEXITCODE -ne 0 -or (-not (Test-Path -LiteralPath $tmpStaged))) {
+                    Write-BridgeStatusJson -State 'FAILED' -Stage 'FAILED' -Pct 0 -TargetVer $targetVer -ReqId $reqId -JobAction $reqAction -Message "Staged bundle not found: $bundleLeaf"
                     throw "Staged bundle not found: $bundleLeaf"
                 }
+                Protect-OscarSecretPath -Path $stagedTmpDir -DockerUsersAccess 'RX'
                 Invoke-SystemUpgrade -TargetVer $targetVer -ZipSource $tmpStaged -ExpectedSha $expectedSha -CreateBackupFirst $backupFirst -ReqId $reqId -JobAction $reqAction
             } finally {
-                Remove-Item -LiteralPath $tmpStaged -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $stagedTmpDir -Recurse -Force -ErrorAction SilentlyContinue
             }
         }
     } catch {

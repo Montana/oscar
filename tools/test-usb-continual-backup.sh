@@ -209,16 +209,25 @@ echo "=== [5/6] Plugging USB SSD back in (attach), exercising Admin UI host agen
 run_usb_a attach
 [[ -f "$work_root/usb-ssd/OSCAR-Backup/packs/archive/archive-2026-10-02.tar" ]]
 
-# Exercise Admin Panel control queue (agent-tick: refresh-status, export-backup-key, set-mode, eject -> SAFE_TO_UNPLUG, attach -> ATTACHED)
+# Exercise Admin Panel control queue (agent-tick: refresh-status, H-10 default-deny + authorized export-backup-key, set-mode, eject -> SAFE_TO_UNPLUG, attach -> ATTACHED)
 ctrl_dir="$work_root/usb-control"
+key_marker="$work_root/usb-key-export.allow"
 mkdir -p "$ctrl_dir"
+cat >"$ctrl_dir/request.json" <<'EOF'
+{"requestId":"req-key-denied-0000","requestedBy":"admin","action":"export-backup-key"}
+EOF
+OSCAR_USB_CONTROL_DIR="$ctrl_dir" OSCAR_USB_KEY_EXPORT_MARKER="$key_marker" run_usb_a agent-tick
+[[ ! -e "$ctrl_dir/escrow-req-key-denied-0000.key" ]] || { echo "FAIL: agent-tick exported backup key without host authorization"; exit 1; }
+grep -Fq '"state":"FAILED"' "$ctrl_dir/status.json" || grep -Fq '"state": "FAILED"' "$ctrl_dir/status.json" || { echo "FAIL: expected FAILED status on unauthorized export-backup-key"; cat "$ctrl_dir/status.json"; exit 1; }
+
+OSCAR_USB_KEY_EXPORT_MARKER="$key_marker" run_usb_a authorize-key-export --ttl-seconds 120 >/dev/null
 cat >"$ctrl_dir/request.json" <<'EOF'
 {"requestId":"req-key-0001","requestedBy":"admin","action":"export-backup-key"}
 EOF
-OSCAR_USB_CONTROL_DIR="$ctrl_dir" run_usb_a agent-tick
-[[ -s "$ctrl_dir/escrow-req-key-0001.key" ]] || { echo "FAIL: agent-tick did not export backup key"; exit 1; }
+OSCAR_USB_CONTROL_DIR="$ctrl_dir" OSCAR_USB_KEY_EXPORT_MARKER="$key_marker" run_usb_a agent-tick
+[[ -s "$ctrl_dir/escrow-req-key-0001.key" ]] || { echo "FAIL: agent-tick did not export backup key after authorize-key-export"; exit 1; }
 cmp -s "$ctrl_dir/escrow-req-key-0001.key" "$work_root/escrow/backup-key.txt" || { echo "FAIL: exported key mismatch"; exit 1; }
-rm -f "$ctrl_dir/escrow-req-key-0001.key"
+rm -f "$ctrl_dir/escrow-req-key-0001.key" "$key_marker"
 
 cat >"$ctrl_dir/request.json" <<'EOF'
 {"requestId":"req-eject-0002","requestedBy":"admin","action":"eject","noSync":true}

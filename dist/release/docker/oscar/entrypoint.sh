@@ -167,6 +167,22 @@ if ! chmod 0600 "${CONFIG_FILE}"; then
     exit 1
 fi
 
+# Enforce owner-only permissions on rotated config.json backups, temporary files,
+# and identity metadata so secrets stored in config.json.bak* are never group- or
+# world-readable across upgrades or restores (defense-in-depth alongside umask 077).
+chmod 0700 "${STATE_DIR}/.moduledata" 2>/dev/null || true
+for sensitive_file in \
+    "${STATE_DIR}"/config.json.bak* \
+    "${STATE_DIR}"/config.json.tmp* \
+    "${STATE_DIR}/.moduledata"/oscar-identity.json*; do
+    if [ -f "${sensitive_file}" ] && [ ! -L "${sensitive_file}" ]; then
+        if ! chmod 0600 "${sensitive_file}"; then
+            echo "ERROR: could not restrict permissions on ${sensitive_file}" >&2
+            exit 1
+        fi
+    fi
+done
+
 if grep -q '__INITIAL_ADMIN_PASSWORD__' "${CONFIG_FILE}"; then
     echo "ERROR: OSCAR configuration still contains an unset administrator password" >&2
     exit 1

@@ -23,7 +23,7 @@ services:
       - ./docker/gateway/default.conf:/etc/nginx/templates/default.conf.template:ro
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,nodev
       - /var/cache/nginx:rw,noexec,nosuid,nodev,mode=0755,uid=101,gid=101
       - /etc/nginx/conf.d:rw,noexec,nosuid,nodev,mode=0755,uid=101,gid=101
     cap_drop:
@@ -137,8 +137,8 @@ services:
       - sandbox_pg:/var/lib/postgresql
     read_only: true
     tmpfs:
-      - /tmp
-      - /var/run/postgresql
+      - /tmp:rw,noexec,nosuid,nodev
+      - /var/run/postgresql:rw,noexec,nosuid,nodev
     cap_drop:
       - ALL
     security_opt:

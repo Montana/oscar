@@ -808,6 +808,7 @@ function Assert-DeploymentPathsSafe {
         (Join-Path $ScriptRoot 'secrets\oscar-db-password.txt'),
         (Join-Path $ScriptRoot 'secrets\postgres-bootstrap-password.txt'),
         (Join-Path $ScriptRoot 'secrets\backup-key.txt'),
+        (Join-Path $ScriptRoot 'secrets\release-signing-pubkey.pem'),
         (Join-Path $ScriptRoot 'tls\server.crt'),
         (Join-Path $ScriptRoot 'tls\server.key'))) {
         $item = Get-Item -LiteralPath $leaf -Force -ErrorAction SilentlyContinue
