@@ -275,13 +275,15 @@ OSCAR Remote Access Administration (Headscale / WireGuard Zero-Trust Sidecar)
         $raDir = Get-RemoteAccessDir
         $cfgFile = Join-Path $raDir 'tunnel.env'
         if (-not (Test-Path -LiteralPath $cfgFile)) { Fail 'Remote access is not configured yet.' }
+        # Validate the replacement key before wiping the enrolled node state.
+        $rawKey = ([System.IO.File]::ReadAllText($keyFile) -replace '[\r\n\s]', '')
+        if ([string]::IsNullOrWhiteSpace($rawKey)) { Fail 'Auth key file is empty.' }
         $stateDir = Join-Path $raDir 'state'
         if (Test-Path -LiteralPath $stateDir) { Remove-Item -LiteralPath $stateDir -Recurse -Force }
         New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
         Protect-OscarSecretPath -Path $raDir -DockerUsersAccess 'RX'
         Protect-OscarSecretPath -Path $stateDir -DockerUsersAccess 'F'
 
-        $rawKey = ([System.IO.File]::ReadAllText($keyFile) -replace '[\r\n\s]', '')
         $rotKeyDest = Join-Path $raDir 'tunnel-auth-key.txt'
         [System.IO.File]::WriteAllText($rotKeyDest, $rawKey, [System.Text.UTF8Encoding]::new($false))
         Protect-OscarSecretPath -Path $rotKeyDest -DockerUsersAccess 'RX'
