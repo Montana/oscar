@@ -393,11 +393,12 @@ case "$subcommand" in
 
         if [[ -n $custom_config ]]; then
             [[ -f $custom_config ]] || fail "Custom config file not found: $custom_config"
+            # Validate the candidate before it replaces a working live proxy config.
+            if command -v python3 >/dev/null 2>&1; then
+                PYTHONPATH="$script_dir/docker/rpm-proxy" python3 -m oscar_rpm_proxy --config "$custom_config" --validate
+            fi
             cp -f "$custom_config" "$config_out"
             chmod 0644 "$config_out"
-            if command -v python3 >/dev/null 2>&1; then
-                PYTHONPATH="$script_dir/docker/rpm-proxy" python3 -m oscar_rpm_proxy --config "$config_out" --validate
-            fi
         else
             [[ -f $from_csv ]] || fail "Input lane CSV file not found: $from_csv"
             py_args=(
