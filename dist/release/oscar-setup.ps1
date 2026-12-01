@@ -787,6 +787,14 @@ function Write-SecretFile([string]$Path, [string]$Value) {
     }
 }
 
+function Clear-BootstrapAdminSecret([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Deployment credential file is unsafe: $Path"
+    }
+    [System.IO.File]::WriteAllText($Path, '# CONSUMED_AT_INIT: Initial bootstrap password hashed into OSCAR state; manage accounts in OSCAR Viewer -> Users & Access.', $Utf8NoBom)
+}
+
 function Assert-DeploymentPathsSafe {
     $paths = @($ScriptRoot, (Join-Path $ScriptRoot 'secrets'), (Join-Path $ScriptRoot 'tls'))
     foreach ($path in $paths) {
@@ -2236,8 +2244,8 @@ try {
                 Enable-StorageDatabaseFeatures
                 Complete-PendingFreshInit
                 if ($env:OSCAR_KEEP_BOOTSTRAP_SECRET -cne 'true') {
-                    # Write-SecretFile never replaces an existing file, so overwrite the bootstrap password in place.
-                    [System.IO.File]::WriteAllText($adminSecretPath, '# CONSUMED_AT_INIT: Initial bootstrap password hashed into OSCAR state; manage accounts in OSCAR Viewer -> Users & Access.', $Utf8NoBom)
+                    # Write-SecretFile never replaces an existing file, so overwrite the bootstrap password in place after verifying the leaf is not a reparse point.
+                    Clear-BootstrapAdminSecret $adminSecretPath
                     Protect-DeploymentFiles
                 }
                 $usbScript = Join-Path $ScriptRoot 'oscar-usb-backup.ps1'
