@@ -339,7 +339,10 @@ the number of active holds. `archive verify` first expands every `ACTIVE` or `SE
 against the three required kinds and fails unless there is exactly one active
 `OBSERVATIONS_PARQUET`, `GENERATION_MANIFEST`, and `DATASTREAM_SCHEMAS` row with a path and SHA-256;
 the Parquet row must also repeat the generation's authoritative `object_path` and `sha256`, and the
-manifest row must repeat its `manifest_path`. It then resolves and hashes those exact required files.
+manifest row must repeat its `manifest_path`. The same snapshot verifies exact relational metadata for
+every query-visible generation: one matching `oscar_archive_id_block`, plus valid `oscar_archive_stream_set`
+membership (and sparse-row confinement) for sparse `RAW_TELEMETRY` generations or at least one
+`oscar_archive_schema` row for event/compacted/legacy generations. It then resolves and hashes those exact required files.
 This prevents stale generation metadata or a missing catalog row from escaping verification
 merely because there was no object row to iterate. Required and supplemental objects come from one
 canonically ordered PostgreSQL snapshot. After hashing and filesystem reconciliation, the command
