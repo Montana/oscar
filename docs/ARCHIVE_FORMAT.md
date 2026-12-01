@@ -1,4 +1,4 @@
-# OSCAR 4.0.2 cold archive format
+# OSCAR 4.0.3 cold archive format
 
 OSCAR's cold observation tier is a portable set of ZSTD-compressed Apache Parquet files, JSON
 manifests, gzip-compressed datastream schema snapshots, and a PostgreSQL catalog. OSCAR uses the
@@ -246,11 +246,13 @@ deployment running the matching release rather than starting older code on a new
 | Table | Role |
 | --- | --- |
 | `oscar_archive_job` | Export attempts, revision, state, error, and two-hour stale-job recovery |
-| `oscar_archive_generation` | Window, profile, object/manifest paths, Parquet hash, ID range, state, parity flag |
+| `oscar_archive_generation` | Window, profile, object/manifest paths, Parquet hash, ID range, state, parity flag, `summary_backfill_flags`, optional 4-byte `telemetry_stream_set_id` FK, and `telemetry_summary_complete` flag (indexed by `oscar_archive_generation_window_end_desc_idx` for `O(log N)` descending pagination and `latestWindowEnd`) |
 | `oscar_archive_object` | Every generation object, kind, relative path, SHA-256, bytes, and lifecycle state |
 | `oscar_archive_id_block` | Generation ID range used to plan exact-ID lookups |
-| `oscar_archive_schema` | PostgreSQL copy of each generation's datastream schemas plus 26 per-generation, per-datastream summary counters (alarm, fault including `Fault - Neutron High`, RS-350 `alarmCategoryCode`, and adjudication-split counts, with whole-generation `TimeContainedSummarySpec` count pushdown and selective `ocr_bloom` on event streams) |
-| `oscar_obs_schema_catalog` | Content-addressed `DataRecord` JSON catalog (`schema_sha256 PRIMARY KEY`) referenced by `oscar_obs_overlay` and `oscar_obs_latest` so per-row `schema_json` stays `NULL` |
+| `oscar_archive_stream_set` | Content-addressed deduplicated `(datastream_ids bigint[], schema_sha256s text[])` catalog (`~1–5` rows over 10 years) referenced by `oscar_archive_generation.telemetry_stream_set_id` so clean write-once `RAW_TELEMETRY` streams omit per-generation `oscar_archive_schema` rows while resolving cold schemas purely in PostgreSQL (zero `schemas.json.gz` disk opens on normal reads) |
+| `oscar_archive_stream_catalog` | Fixed `O(datastreams)` summary (`min_window_start`, `max_window_end`, `has_telemetry_profile`) powering `O(1)` pure-event profile scoping and `O(1)` short-circuiting of `loadVerifiedColdLatestByDataStream` (even for lanes offline for years) |
+| `oscar_archive_schema` | Per-generation, per-datastream summary counters (26 alarm, fault including `Fault - Neutron High`, RS-350 `alarmCategoryCode`, and adjudication-split counts, WGS-84 spatial envelopes, and selective `ocr_bloom` on event streams). Full rows for `RAW_EVENTS` / `DAILY_EVENTS` / `MONTHLY_EVENTS` / legacy generations; **sparse-signal** for `RAW_TELEMETRY` (written only when a stream carries a non-zero signal counter or WGS-84 spatial bounds) |
+| `oscar_archive_schema_blob` | Content-addressed `DataRecord` JSON catalog (`schema_sha256 PRIMARY KEY`) referenced by `oscar_archive_schema`, `oscar_archive_stream_set`, `oscar_obs_overlay`, and `oscar_obs_latest` so per-row `schema_json` stays `NULL` |
 | `oscar_obs_latest` | Latest observation per datastream (synchronized across Parquet activation and `oscar_obs_overlay` updates via `schema_sha256`) for `< 0.5 ms` `resultTime=latest` / `phenomenonTime=latest` queries |
 | `oscar_obs_storage_route` | Stable mutable-versus-immutable classification for each observed datastream |
 | `oscar_obs_stage_partition` | Attached/detached catalog for short-lived LOGGED Parquet-primary staging children |
@@ -317,9 +319,14 @@ stale generation pointer—as an empty successful verification. Verification rea
 catalog snapshot before the file checks and requires the same snapshot afterward, so live archive
 activation or purge makes the command fail/retry rather than report a mixed-time success.
 The same snapshot verifies exactly one `oscar_archive_id_block` per query-visible generation, with
-`min_id`/`max_id` equal to the generation bounds, and requires at least one matching
-`oscar_archive_schema` row. This detects relational-catalog damage even when all three immutable
-files and their checksums remain intact.
+`min_id`/`max_id` equal to the generation bounds, and validates relational schema coverage: for
+sparse `RAW_TELEMETRY` generations (`telemetry_stream_set_id IS NOT NULL`), the referenced
+`oscar_archive_stream_set` row must exist with non-empty parallel `datastream_ids` / `schema_sha256s`
+arrays and every sparse `oscar_archive_schema` row (if any) must belong to `datastream_ids`; for
+all event, compacted, and legacy generations (`telemetry_stream_set_id IS NULL`), at least one
+matching `oscar_archive_schema` row is required. This detects relational-catalog damage even when
+all three immutable files and their checksums remain intact (and remains backward-compatible with
+pre-migration databases where `oscar_archive_stream_set` does not yet exist).
 
 All embedded DuckDB `1.5.6.0` work is resource bounded. Production defaults limit each connection to
 256 MiB of memory, two threads, and 4 GiB (`4,096 MiB`) of spill in a private per-operation directory

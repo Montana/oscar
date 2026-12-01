@@ -1620,7 +1620,14 @@ case "$command_name" in
         preflight_fresh_init >/dev/null
         ensure_fresh_init_volumes
         require_managed_environment_bindings
-        [[ -e $script_dir/secrets/oscar-admin-password.txt ]] || write_secret "$script_dir/secrets/oscar-admin-password.txt" "$(read_admin_password)"
+        if [[ ! -e $script_dir/secrets/oscar-admin-password.txt ]]; then
+            # Capture first: a failure inside "$(...)" as a command argument would be ignored and
+            # leave an empty secret file that every later init run then refuses to replace.
+            initial_admin_password=$(read_admin_password)
+            [[ -n $initial_admin_password ]] || fail 'Initial OSCAR administrator password must not be empty.'
+            write_secret "$script_dir/secrets/oscar-admin-password.txt" "$initial_admin_password"
+            unset initial_admin_password
+        fi
         [[ -e $script_dir/secrets/oscar-db-password.txt ]] || write_secret "$script_dir/secrets/oscar-db-password.txt" "$(random_password)"
         [[ -e $script_dir/secrets/postgres-bootstrap-password.txt ]] || write_secret "$script_dir/secrets/postgres-bootstrap-password.txt" "$(random_password)"
         if [[ $(configured_backup_mode) == single ]]; then

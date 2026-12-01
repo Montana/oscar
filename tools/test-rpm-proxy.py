@@ -102,6 +102,15 @@ class OscarRpmProxyTestSuite(unittest.IsolatedAsyncioTestCase):
             self.assertIn(",Rapiscan,127.0.0.1,12650,", emitted_lines[50])
             self.assertEqual(emitted_lines[51], "#WEBRELAY,lane-01,true,AUTO,198.51.100.50,80,admin,,true,2500")
 
+            # 1b) A CSV rejected by the strict schema must leave the existing live config untouched
+            live_before = cfg_port.read_text(encoding="utf-8")
+            bad_csv = tmp_dir / "bad-port.csv"
+            bad_csv.write_text(rows[0] + "\n" + rows[1].replace(",1600,", ",70000,") + "\n", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                generate_proxy_config_from_csv(bad_csv, output_config_path=cfg_port, base_port=12601)
+            self.assertEqual(cfg_port.read_text(encoding="utf-8"), live_before)
+            self.assertEqual(sorted(p.name for p in tmp_dir.iterdir() if "candidate" in p.name), [])
+
             # 2) Virtual-IP :1600 + loopback dual-listener generation
             cfg_vip = tmp_dir / "proxy-vip.json"
             emitted_vip_csv = tmp_dir / "oscar-vip-proxied.csv"

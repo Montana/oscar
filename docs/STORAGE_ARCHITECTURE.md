@@ -1,6 +1,6 @@
-# OSCAR 4.0.2 storage architecture
+# OSCAR 4.0.3 storage architecture
 
-OSCAR 4.0.2 separates live operational data, durable RPM source records, retained media, and
+OSCAR 4.0.3 separates live operational data, durable RPM source records, retained media, and
 long-term observation history. PostgreSQL 19.0 + PostGIS 3.7.0 (native versioned
 `PGDATA=/var/lib/postgresql/19/docker` inside `oscar_postgres_data:/var/lib/postgresql`, zero
 anonymous Docker volumes) remains the authoritative hot store and metadata catalog; immutable Apache
@@ -153,7 +153,7 @@ SSD/NVMe-tuned asynchronous worker I/O and LZ4 WAL compression (`shm_size: 256m`
 `wal_compression=lz4`). A persisted observation becomes durable staging only after that database
 commit succeeds; the primary profile is not a direct-to-Parquet acknowledgement path.
 
-`PARQUET_PRIMARY` is the sole supported tiered storage mode in OSCAR 4.0.2:
+`PARQUET_PRIMARY` is the sole supported tiered storage mode in OSCAR 4.0.3:
 `StorageMode.HOT_RETENTION` is `@Deprecated` and fails closed at startup in
 `TieredArchiveConfig.validate()` and `archiveCutoff()`. When `archive.enabled=true`, persisted
 detector rows route into short-lived LOGGED children keeping only lean routing, export
@@ -223,28 +223,29 @@ streams (`sensorLocation`, `adjudicationCodes`, `siteInfo`, ~52 rows total) in `
 `adjudication` observation and updates the archived `occupancy` via `oscar_obs_overlay` +
 `oscar_obs_latest` without rewriting Parquet, while `oscar_tombstone` scopes tombstones by
 `datastream_id` (with startup backfill of legacy `NULL` tombstones) so `resultTime=latest` pushdown
-applies to any datastream without active overlays or tombstones. Meanwhile, `oscar_obs_latest` serves `< 0.5 ms`
-`resultTime=latest` / `phenomenonTime=latest` queries for sparse streams, `oscar_archive_schema`
-stores 26 per-generation, per-datastream summary counters (including per-category unadjudicated and
-adjudicated Gamma, Neutron, and Gamma-Neutron alarm counters, `Fault - Neutron High` and Gamma/Extended-Occupancy
-fault counters, and RS-350 `alarmCategoryCode = 'Gamma'` / `'Neutron'` counters) so `StatisticsOutput`,
-`ReportDataAggregator`, and Dashboard/Event Log/StatusTable alarm, tamper, & fault counts sum interior
-unmutated generations in SQL in `< 1 ms` and prune zero-match generations without opening Parquet files
-(including exact disjoint cross-property `tamperStatus = true OR alarmState = 'Fault - ...'` pushdown).
-Every summary lookup keeps `s.generation_id = ANY (?::uuid[])` chunked in `2,048`-UUID batches so
-bounded `7d`/`15d`/`30d` windows stay strictly `O(window_size)` across 10 years (`175,200+`
-`RAW_TELEMETRY` generations); pure event-stream queries restrict catalog scans via
-`oscar_archive_generation_time_idx` to `EVENT_QUERY_PROFILES` (`RAW_GATED`, `RAW_EVENTS`,
-`DAILY_EVENTS`, `MONTHLY_EVENTS`, verified per-stream to have no legacy telemetry generations); plain
-unfiltered `LIMIT`-bounded reads slice `candidatesInitialClusters` by `row_count` so DuckDB opens only
-the minimum prefix of Parquet files needed; nightly `reindexMutableTables()` bloat-gates
-`oscar_archive_schema` once it exceeds `256 MiB` (`>= 50,000` dead tuples or `>= 10%` dead ratio); and
-`PostgisCommandStoreImpl` prunes completed transient (`fileControl` / `hlsControl`, non-`adjudicationControl`)
-commands older than 24 hours. On startup, `ArchiveCatalog.migrate()` is gated by catalog schema
-version `v5`, OSCAR reconciles existing `oscar_obs_storage_route` entries for all 25 persisted outputs to
-`immutable=true`, reclaims empty expired or retired `osg_*` stage partitions, latches
-`stageLegacyAllowlistedRowsBatch()` once caught up, and drains any pending pre-upgrade summary
-backfills asynchronously in bounded newest-first batches.
+applies to any datastream without active overlays or tombstones. Meanwhile, `oscar_obs_latest` serves `< 0.5 ms` `resultTime=latest` / `phenomenonTime=latest` queries for sparse and high-rate streams alike, backed by the fixed-size `O(datastreams)` `oscar_archive_stream_catalog` (`min_window_start`, `max_window_end`, `has_telemetry_profile`) and the partial descending index `oscar_archive_generation_window_end_desc_idx (store_key, id_scope, window_end DESC, id) WHERE state IN ('ACTIVE','SEALED')`. Whenever `oscar_obs_latest` points to a stream's newest generation (`sc.max_window_end <= g.window_end`), `loadVerifiedColdLatestByDataStream` short-circuits both catalog anti-joins to **`0` generation rows scanned** (`~0.3 ms` across 51 active + long-offline streams over 17,520 generations), while `latestWindowEnd` (`~0.095 ms`) and descending `candidatesInitialClusters` pagination (`~0.032 ms`) seek `oscar_archive_generation_window_end_desc_idx` directly.
+
+To keep PostgreSQL catalog and index growth flat across 10+ years of write-once `RAW_TELEMETRY` (`48` files/day = `175,200` generations over 10 years on 50 lanes), `oscar_archive_schema` is **sparse-signal** for `RAW_TELEMETRY`:
+- **Deduplicated Stream Sets (`oscar_archive_stream_set`):** At `RAW_TELEMETRY` activation, the sorted `(datastream_id[], schema_sha256[])` tuple is content-addressed into `oscar_archive_stream_set` (~1–5 rows total over 10 years, `< 48 KiB`), referenced by a 4-byte `oscar_archive_generation.telemetry_stream_set_id` FK plus `telemetry_summary_complete = true`. PostgreSQL evaluates stream-set membership **once per query** (`InitPlan`, `< 0.01 ms`) and resolves cold telemetry schemas purely in PostgreSQL via `oscar_archive_stream_set` + `oscar_archive_schema_blob` (**zero `schemas.json.gz` disk opens** on normal reads, while retaining `generation-<uuid>.schemas.json.gz` on disk as an immutable, SHA-256-verified recovery sidecar).
+- **Sparse Fault & Spatial Rows (`oscar_archive_schema`):** All-zero, non-spatial `RAW_TELEMETRY` streams (~99.93% of telemetry stream-generation pairs) write **zero rows** to `oscar_archive_schema`, cutting 10-year `oscar_archive_schema` + index size by **~99.9%** (`~18 GiB` -> `~13–25 MiB`, fitting permanently inside `shared_buffers`). Any telemetry stream carrying a non-zero alarm/fault/tamper/occupancy signal or WGS-84 spatial envelope still writes a sparse `summary_version = 2` row, and `oscar_archive_schema` retains full rows for all `RAW_EVENTS`, `DAILY_EVENTS`, `MONTHLY_EVENTS`, and legacy generations. As a result, `StatisticsOutput`, `ReportDataAggregator`, and Dashboard/Event Log/StatusTable alarm, tamper, & fault counts (`26` counters including `Fault - Neutron High` and RS-350 `alarmCategoryCode`) still sum interior unmutated generations in SQL in `< 1 ms` with **0 DuckDB opens** across 10 years (including exact disjoint cross-property `tamperStatus = true OR alarmState = 'Fault - ...'` pushdown), while `row_count`-dependent expressions (`Filter.INCLUDE`, unqualified `adjudicatedIdsCount = 0`, and non-alarm telemetry CQL) are guarded by `JsonCqlEvaluator.isZeroExprOnOmittedTelemetryRow(...)` so omitted telemetry rows are never falsely pruned.
+
+Every summary lookup keeps `s.generation_id = ANY (?::uuid[])` chunked in `2,048`-UUID batches so bounded `7d`/`15d`/`30d` windows stay strictly `O(window_size)` across 10 years (`175,200+` `RAW_TELEMETRY` generations); pure event-stream queries restrict catalog scans via `oscar_archive_generation_time_idx` to `EVENT_QUERY_PROFILES` (`RAW_GATED`, `RAW_EVENTS`, `DAILY_EVENTS`, `MONTHLY_EVENTS`, verified in `O(1)` via `oscar_archive_stream_catalog.has_telemetry_profile`); plain unfiltered `LIMIT`-bounded reads slice `candidatesInitialClusters` by `row_count` so DuckDB opens only the minimum prefix of Parquet files needed; nightly `reindexMutableTables()` bloat-gates `oscar_archive_schema` once it exceeds `256 MiB` (`>= 50,000` dead tuples or `>= 10%` dead ratio); and `PostgisCommandStoreImpl` prunes completed transient (`fileControl` / `hlsControl`, non-`adjudicationControl`) commands older than 24 hours.
+
+### Multi-Year PostgreSQL Catalog Footprint (50-Lane Measured Reference)
+
+Developers modifying archive catalog tables or queries should maintain these growth bounds (measured on PostgreSQL 19.0 + PostGIS 3.7.0 across `17,520` `RAW_TELEMETRY` generations × `370` streams = 1 full year):
+
+| Catalog Table(s) (+ All Indexes) | Growth Complexity | Measured 1-Year (50 Lanes) | Projected 10-Year (50 Lanes) | Purpose |
+| :--- | :--- | :---: | :---: | :--- |
+| `oscar.obs` + 30-min `osg_*` children | **`O(1)`** | ~1–2 h hot + ~52 rows | **`O(1)`** (flat forever) | Short-lived LOGGED staging partitions retired via `NO INHERIT` + `DROP TABLE` |
+| `oscar_obs_latest`, `oscar_archive_schema_blob`, `oscar_archive_stream_catalog`, `oscar_archive_stream_set` | **`O(datastreams)`** | `~350 KiB` combined | **`< 3 MiB`** (flat forever) | Latest per-stream observation, content-addressed schemas, stream time bounds/profile flags, deduplicated telemetry stream sets |
+| `oscar_archive_schema` (+ PK & `datastream_idx`) | **`O(months + sparse faults/GPS)`** | **`1.27 MiB`** (down from `~1.8 GiB`) | **`~13–25 MiB`** (**99.9% smaller**) | Compacted event summaries + ~0.07% sparse telemetry fault/GPS rows (`0` DuckDB opens on 10-year fault counts) |
+| `oscar_archive_generation` (+ indexes incl. `window_end_desc_idx`) | **`O(files)`** (48/day) | **`13 MiB`** | **`~130 MiB`** | 1 row per immutable Parquet file (`4`-byte `telemetry_stream_set_id`, zero inline `bigint[]` TOAST) |
+| `oscar_archive_object`, `oscar_archive_job`, `oscar_archive_id_block`, `oscar_archive_verification` | **`O(files)`** | `~32 MiB` | **`~310–350 MiB`** | Immutable file SHA-256 registry, job audit, coarse ID blocks, and parity receipts |
+| `oscar_obs_overlay` / `oscar_tombstone` | **`O(recent cold edits)`** | `< 2 MiB` | **`< 5 MiB`** | Cold adjudications/edits (folded into `DAILY_EVENTS` / `MONTHLY_EVENTS` and deleted from SQL) |
+| `oscar_event_locator` | **`O(events)`** | `~50–250 MiB` | `~0.5–2.5 GiB` | Direct `eventId` UUID -> generation lookup (`< 0.5 ms` PK lookup; never grows with 1 Hz telemetry) |
+
+On startup, `ArchiveCatalog.migrate()` is gated by catalog schema version `v5` (and performs a one-time idempotent backfill of `oscar_archive_stream_catalog` when upgrading existing archives), OSCAR reconciles existing `oscar_obs_storage_route` entries for all 25 persisted outputs to `immutable=true`, reclaims empty expired or retired `osg_*` stage partitions, latches `stageLegacyAllowlistedRowsBatch()` once caught up, and drains any pending pre-upgrade summary backfills asynchronously in bounded newest-first batches.
 
 An asynchronous single-worker cycle starts immediately when the database module starts, then runs
 every minute. In `PARQUET_PRIMARY`, allowlisted observations route to UTC-aligned, LOGGED 30-minute
@@ -308,7 +309,7 @@ Measured 50-lane live production traffic on Ubuntu Server 24.04/26.04 LTS (`~165
 
 | Workload Tier | Streams | Measured 50-Lane Volume (`6`-Lane Type A) | Typical Query Pattern | Storage Strategy |
 | :--- | :--- | :--- | :--- | :--- |
-| **High-rate telemetry, status & mobile (`RAW_TELEMETRY`)** | 16 streams: `gammaCounts`, `gammaThreshold`, `neutronCounts`, `connectionStatus`, `occupancyStatus`, `emlScanContextual`, `emlContextual`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`, `status`, `location`, `KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport` | **`~98.1%` of persisted rows** (`~7.9M` rows/day, `~165k` rows per 30-min window on 50 lanes; `dailyFile` adds `0` rows via `liveOnlyOutputNames`) | Narrow 15-second to 5-minute lane-inspection windows (`1–2` files opened) | **Write-once Parquet V2** (`archive_version = 2`, 11 base columns, `ROW_GROUP_SIZE = 65536`, `effectiveTelemetryExportUncompressedBytes = 128 MiB` at `256 MiB` DuckDB limit, `ocr_bloom = NULL`). **Exactly `1` file per 30m window (`48` files/day), `1.0x` write amplification, NEVER rewritten.** |
+| **High-rate telemetry, status & mobile (`RAW_TELEMETRY`)** | 16 streams: `gammaCounts`, `gammaThreshold`, `neutronCounts`, `connectionStatus`, `occupancyStatus`, `emlScanContextual`, `emlContextual`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`, `status`, `location`, `KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport` | **`~98.1%` of persisted rows** (`~7.9M` rows/day, `~165k` rows per 30-min window on 50 lanes; `dailyFile` adds `0` rows via `liveOnlyOutputNames`) | Narrow 15-second to 5-minute lane-inspection windows (`1–2` files opened) | **Write-once Parquet V2 + Deduplicated Stream Sets & Sparse Catalog Rows** (`archive_version = 2`, 11 base columns, `ROW_GROUP_SIZE = 65536`, `effectiveTelemetryExportUncompressedBytes = 128 MiB` at `256 MiB` DuckDB limit, `ocr_bloom = NULL`). **Exactly `1` file per 30m window (`48` files/day), `1.0x` write amplification, NEVER rewritten.** All-zero non-spatial streams (~99.93%) are omitted from `oscar_archive_schema` and deduplicated into `oscar_archive_stream_set` (4-byte `telemetry_stream_set_id` FK), while faulted/GPS streams keep sparse `oscar_archive_schema` rows. |
 | **Searchable events & summaries (`RAW_EVENTS` -> `DAILY_EVENTS` -> `MONTHLY_EVENTS`)** | 9 streams: `occupancy`, `alarm`, `adjudication`, `report`, `vehicleOcr`, `emlAnalysis`, `tamper`, `siteStatistics`, `nationalSummary` | **`~1.9%` of persisted rows** (`156.9k` rows/day, **`7.0 MiB/day` raw -> `~1.5–2.0 GiB/yr` compacted**)<br>*(6-lane: `17.3k` rows/day, `1.0 MiB/day` raw -> `~0.25–0.36 GiB/yr` compacted)* | Multi-week/multi-year Event Log, Dashboard, OCR container search, and adjudication queries | **Parquet V2 + Bloom + Event-Only LSM Compaction** (`archive_version = 2`, 20 columns = 11 base + 9 pre-extracted projected scalar columns `ocr_norm`, `occ_obs_id`, `event_id`, `adj_code`, `adj_count`, `gamma_alarm`, `neutron_alarm`, `max_gamma`, `max_neutron`, Split-Block Bloom filters at `0.01` FPR, 26 `oscar_archive_schema` summary counters, selective 256-byte `ocr_bloom` + `[ocr_min_norm, ocr_max_norm]` on `vehicleOcr`). |
 
 Re-compacting `1 Hz` telemetry creates `2.0x` write amplification (`~560–680 GiB` of unnecessary NVMe rewrites over 10 years on 50 lanes), heavy background CPU/disk/WSL 2 `9p` I/O contention, and zero query-latency gain for 15-second event charts. Splitting at export time (and keeping `"dailyFile"` in `liveOnlyOutputNames`, eliminating `-35.4%` of telemetry rows and `~250 GiB` of 10-year Parquet writes) leaves telemetry permanent at `1.0x` write amplification while `ArchiveCompactionManager` compacts ONLY the compact `~1.9%` event tier:
@@ -589,7 +590,7 @@ policy to hot, cold, exported, and backup copies.
 
 ## 4.0.0 clean-start baseline & forward compatibility boundary
 
-OSCAR 4.0.2 establishes the permanent clean-start storage profile:
+OSCAR 4.0.3 establishes the permanent clean-start storage profile:
 
 - `OscarTieredObsSystemDatabaseConfig` with exclusive `PARQUET_PRIMARY` (`StorageMode.HOT_RETENTION`
   is `@Deprecated` and fails closed at startup), sequential IDs, batched commit-durable PostgreSQL

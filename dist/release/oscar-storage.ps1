@@ -3786,6 +3786,25 @@ COMMIT;
 
 function Confirm-ArchiveObjects([switch]$RejectPartials) {
     Assert-Configured
+    $hasStreamSetLines = @(Invoke-PsqlLines "SELECT (to_regclass(current_schema()||'.oscar_archive_stream_set') IS NOT NULL)::int;")
+    $hasStreamSet = ($hasStreamSetLines.Count -gt 0 -and $hasStreamSetLines[0].Trim() -ceq '1')
+    $schemaCountSql = if ($hasStreamSet) {
+        @"
+CASE WHEN g.telemetry_stream_set_id IS NOT NULL
+                THEN coalesce((SELECT CASE WHEN cardinality(ss.datastream_ids) > 0
+                                            AND cardinality(ss.datastream_ids) = cardinality(ss.schema_sha256s)
+                                            AND NOT EXISTS (SELECT 1 FROM oscar_archive_schema schema_row
+                                                             WHERE schema_row.generation_id=g.id
+                                                               AND NOT (schema_row.datastream_id = ANY (ss.datastream_ids)))
+                                           THEN cardinality(ss.datastream_ids)::text ELSE '0' END
+                                 FROM oscar_archive_stream_set ss
+                                WHERE ss.id=g.telemetry_stream_set_id), '0')
+                ELSE (SELECT count(*)::text FROM oscar_archive_schema schema_row
+                       WHERE schema_row.generation_id=g.id) END
+"@
+    } else {
+        "(SELECT count(*)::text FROM oscar_archive_schema schema_row WHERE schema_row.generation_id=g.id)"
+    }
     $sql = @"
 WITH required(kind) AS (
     VALUES ('OBSERVATIONS_PARQUET'),('GENERATION_MANIFEST'),('DATASTREAM_SCHEMAS')
@@ -3823,8 +3842,7 @@ WITH required(kind) AS (
                                   WHERE block.generation_id=g.id
                                     AND block.min_id=g.min_id AND block.max_id=g.max_id)
                 THEN 'MATCH' ELSE 'MISMATCH' END,
-           (SELECT count(*)::text FROM oscar_archive_schema schema_row
-             WHERE schema_row.generation_id=g.id),
+           $schemaCountSql,
            ''::text,coalesce(g.object_path,''),coalesce(g.sha256,''),coalesce(g.manifest_path,'')
       FROM oscar_archive_generation g
      WHERE g.state IN ('ACTIVE','SEALED')

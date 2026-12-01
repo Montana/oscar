@@ -1,6 +1,6 @@
-# OSCAR 4.0.2 Guided Walkthrough Refresher (`:443`) & Ephemeral Hands-On Training Sandbox (`oscar-sandbox` `:8444`)
+# OSCAR 4.0.3 Guided Walkthrough Refresher (`:443`) & Ephemeral Hands-On Training Sandbox (`oscar-sandbox` `:8444`)
 
-OSCAR 4.0.2 provides two complementary, built-in training and refresher experiences for gatehouse operators, shift supervisors, and system administrators:
+OSCAR 4.0.3 provides two complementary, built-in training and refresher experiences for gatehouse operators, shift supervisors, and system administrators:
 
 1. **Anytime Live Console Guided Walkthrough (`:443` — Read-Only Refresher Mode):** Click **Guided Walkthrough** (*graduation-cap icon* in the top navigation bar, or inside **Help (`?`)** — *circled question-mark icon* — `-> Manual & Video Guides`) at any time during a live shift to open the side-by-side coach (`READ-ONLY REFRESHER` badge). Designed as a complete, self-contained primary learning path for operators, supervisors, and administrators, users can browse all **22 role-based labs** (100% localized across `en`, `es`, `fr`, `el` with per-lab **Plain-Language Key Terms** glossaries, **Watch Out / Common Pitfalls** callouts, role permission summaries, and track progress bars), watch offline `1080p` 4-language captioned videos, view annotated `1920×1080` reference screenshots, read inline visual symbol introductions for every navigation icon, navigate to pages, and click **Highlight [Page / Tool] Icon** with **zero** simulated alarm injections, **zero** `/stage-track` server mutations, and **zero** background polling when closed.
 2. **Isolated Ephemeral Hands-On Practice Sandbox (`oscar-sandbox` on `:8444`):** Launch a completely isolated disposable practice stack (`1-click` from inside **Guided Walkthrough** or **Help (`?`)** when `enable-ui-bridge` is active on Ubuntu, or via `oscar.sh` / `oscar.bat sandbox start`) to inject simulated radiation alarms and detector faults, upload practice `.n42` / `.uff` / `.csv` / `.pmtiles` files, and practice **Split-Pane SensorHub Admin** edits with 100% zero impact on live PostgreSQL, Parquet archives, `config.json`, or physical RPM relays.
@@ -31,7 +31,7 @@ A core requirement of radiation portal operations is that training data, practic
 | Dimension | Operational OSCAR (`compose.yaml`, `:443`) | Ephemeral Training Sandbox (`compose.sandbox.yaml`, `:8444`) |
 | :--- | :--- | :--- |
 | **Docker Compose Project** | `oscar` | `oscar-sandbox` |
-| **Container Images** | `oscar:4.0.2`, `oscar-postgis:4.0.2`, `nginx-unprivileged:1.30.8-alpine` | Reuses the exact already-installed `4.0.0` images (`0 B` extra image download) |
+| **Container Images** | `oscar:4.0.3`, `oscar-postgis:4.0.3`, `nginx-unprivileged:1.30.8-alpine` | Reuses the exact already-installed `4.0.0` images (`0 B` extra image download) |
 | **PostgreSQL Volume** | `oscar_postgres_data:/var/lib/postgresql` (persistent PG 19.0 native versioned `PGDATA=/var/lib/postgresql/19/docker`, checksummed, `0` anonymous volumes) | `oscar_sandbox_pg:/var/lib/postgresql` (disposable PG 19.0 native versioned `PGDATA`, `0` anonymous volumes, wiped on `stop`/`reset`/TTL) |
 | **Application State Volume** | `oscar_oscar_state` (persistent `config.json`, Passkeys, journals) | `oscar_sandbox_state` (disposable, wiped on `stop`/`reset`/TTL) |
 | **Parquet Cold Archive** | Host bind-mount `OSCAR_ARCHIVE_DIR` (`"storageMode": "PARQUET_PRIMARY"`, `"enabled": true`) | **Zero host bind-mounts**; `tmpfs` `/var/lib/oscar/archive` + `"storageMode": "PARQUET_PRIMARY"` with `"enabled": false` (no `HOT_RETENTION` rewrite in `entrypoint.sh`, full ephemeral CRUD, `0` `.parquet` files, `0` `osg_*` stage partitions, `0` legacy GIN indexes) |
@@ -46,7 +46,7 @@ A core requirement of radiation portal operations is that training data, practic
 
 ### 2.1 Ubuntu Server 24.04 & 26.04 LTS CLI
 
-From the extracted OSCAR 4.0.2 release directory:
+From the extracted OSCAR 4.0.3 release directory:
 
 ```bash
 # Launch the isolated sandbox on HTTPS port 8444 (default 120-minute auto-expiry TTL)
@@ -70,7 +70,7 @@ sudo bash oscar.sh sandbox stop
 
 ### 2.2 Windows 11 + Docker Desktop (WSL 2) CLI
 
-From an Administrator PowerShell or Command Prompt in the OSCAR 4.0.2 release directory:
+From an Administrator PowerShell or Command Prompt in the OSCAR 4.0.3 release directory:
 
 ```powershell
 # Launch the isolated sandbox on HTTPS port 8444
@@ -86,7 +86,7 @@ From an Administrator PowerShell or Command Prompt in the OSCAR 4.0.2 release di
 
 ### 2.3 Sign-In Convenience & Built-In 1-Click Browser Launch (`Guided Walkthrough` & `Help (?)`)
 
-- **Seamless Existing Credentials:** When launched on an initialized OSCAR host, `oscar-sandbox` performs a **one-way read-only seed** of the site's TLS certificate (`tls/server.crt`) and user identity store (`.moduledata/oscar-identity.json`) into `/run/oscar-sandbox` (Ubuntu) or `%ProgramData%\OSCAR\sandbox-runtime` (Windows) and `oscar_sandbox_state`. Administrators and operators open `https://<oscar-host>:8444` and sign in using their **existing username, password, or offline WebAuthn Passkey** — while any password changes, practice user invites, or deletions inside `:8444` never touch production `oscar_oscar_state`. (Pass `--admin-password <password>` / `-AdminPassword <password>` to use an independent password instead, or launch on an uninitialized host to receive an auto-generated `Sandbox-<hex>` password.)
+- **Seamless Existing Credentials & HSTS-Safe TLS:** When launched on an initialized OSCAR host, `oscar-sandbox` mounts the deployment's trusted TLS certificate and key (`tls/server.crt` + `tls/server.key`) **read-only directly into the unprivileged `sandbox-gateway` Nginx container** (never copying `tls/server.key` into `/run/oscar-sandbox` or `%ProgramData%\OSCAR\sandbox-runtime` and never exposing it to `sandbox-oscar` or `sandbox-postgres`, falling back to an ephemeral self-signed keypair only when no host deployment TLS exists) and performs a **one-way read-only seed** of the user identity store (`.moduledata/oscar-identity.json`) into `oscar_sandbox_state`. Administrators and operators open `https://<oscar-host>:8444` with zero HSTS browser lockout and sign in using their **existing username, password, or offline WebAuthn Passkey** — while any password changes, practice user invites, or deletions inside `:8444` never touch production `oscar_oscar_state`. (Pass `--admin-password <password>` / `-AdminPassword <password>` to use an independent password instead, or launch on an uninitialized host to receive an auto-generated `Sandbox-<hex>` password.)
 - **Out-of-the-Box 1-Click Browser Launcher in `Guided Walkthrough` & `Help (?)`:** Standard `oscar init`, `start`, `restart`, and `upgrade` runs automatically install and enable the lightweight host queue watcher on both **Ubuntu Server 24.04 & 26.04 LTS** (`oscar-sandbox-agent.path` + `oscar-sandbox-agent.timer`) and **Windows 11** (`OSCAR-SandboxAgent` Scheduled Task) with zero `docker.sock` exposure inside the `oscar` container. Clicking **Guided Walkthrough** in the top bar or **Help (`?`) -> Manual & Video Guides** displays live `:8444` status, auto-shutdown countdown, and a **1-click `Launch Practice Sandbox (:8444)`** button available to any signed-in user (idempotent if already running), while early **Stop** and **Reset** remain Administrator-only. Administrators who prefer CLI-only `:8444` startup can opt out anytime via `sudo bash oscar.sh sandbox disable-ui-bridge` / `.\oscar.bat sandbox disable-ui-bridge` (or `OSCAR_SANDBOX_UI_BRIDGE=disabled` in `.env`, and re-enable via `enable-ui-bridge`).
 
 ![Hands-On Training Sandbox Coach and Operator Lab](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/51-training-sandbox-coach-and-operator-lab.png)

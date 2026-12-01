@@ -1974,6 +1974,40 @@ public static class OscarLongPathTestHelper {
         }
     }
 
+    # Regression checks for PR #120 (multi-SSH-key preservation in Read-SshKeysFromFiles
+    # and rotate-key validating non-empty key before deleting tunnel state)
+    $autoinstallPs1 = Join-Path $repoRoot 'dist\release\ubuntu\create-autoinstall-usb.ps1'
+    $autoinstallSrc = [IO.File]::ReadAllText($autoinstallPs1)
+    $fnStart = $autoinstallSrc.IndexOf('function Read-SshKeysFromFiles')
+    $fnEnd = $autoinstallSrc.IndexOf('function New-RandomUsbPassword', $fnStart)
+    Assert-True ($fnStart -ge 0 -and $fnEnd -gt $fnStart) 'Could not locate Read-SshKeysFromFiles in create-autoinstall-usb.ps1.'
+    $readKeysDef = $autoinstallSrc.Substring($fnStart, $fnEnd - $fnStart)
+    & {
+        Invoke-Expression $readKeysDef
+        $sshTestDir = Join-Path $temporaryRoot 'ssh-multi-key-test'
+        New-Item -ItemType Directory -Path $sshTestDir -Force | Out-Null
+        $k1 = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOne111111111111111111111111111111111 admin1@example.test'
+        $k2 = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyTwo222222222222222222222222222222222 admin2@example.test'
+        $multiFile = Join-Path $sshTestDir 'multi.pub'
+        [IO.File]::WriteAllText($multiFile, "# comment`n$k1`n`n$k2`n", [Text.UTF8Encoding]::new($false))
+        $collected = @(Read-SshKeysFromFiles @($multiFile))
+        Assert-True ($collected.Count -eq 2) "Read-SshKeysFromFiles collapsed 2 keys into $($collected.Count) element(s)."
+        Assert-True ($collected[0] -is [string] -and $collected[0] -ceq $k1) 'First SSH key mismatch.'
+        Assert-True ($collected[1] -is [string] -and $collected[1] -ceq $k2) 'Second SSH key mismatch.'
+        $emptyFile = Join-Path $sshTestDir 'empty.pub'
+        [IO.File]::WriteAllText($emptyFile, "# comment only`n", [Text.UTF8Encoding]::new($false))
+        $emptyCollected = @(Read-SshKeysFromFiles @($emptyFile))
+        Assert-True ($emptyCollected.Count -eq 0) "Expected 0 keys from comment-only file, got $($emptyCollected.Count)."
+    }
+
+    $raPs1Path = Join-Path $repoRoot 'dist\release\oscar-remote-access.ps1'
+    $raPs1Src = [IO.File]::ReadAllText($raPs1Path)
+    $rotIdx = $raPs1Src.IndexOf("'rotate-key'")
+    $rawKeyIdx = $raPs1Src.IndexOf('Auth key file is empty.', $rotIdx)
+    $rmStateIdx = $raPs1Src.IndexOf('Remove-Item -LiteralPath $stateDir', $rotIdx)
+    Assert-True ($rotIdx -ge 0 -and $rawKeyIdx -gt $rotIdx -and $rmStateIdx -gt $rawKeyIdx) `
+        'oscar-remote-access.ps1 rotate-key must reject an empty key file before removing $stateDir.'
+
     Write-Host 'OSCAR Windows PowerShell 5.1 storage safety tests passed.' -ForegroundColor Green
 } finally {
     Remove-Item Env:OSCAR_STORAGE_TEST_MODE -ErrorAction SilentlyContinue

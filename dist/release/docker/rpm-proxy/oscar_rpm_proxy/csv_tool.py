@@ -4,6 +4,7 @@ import csv
 import io
 import ipaddress
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -219,10 +220,19 @@ def generate_proxy_config_from_csv(
         "services": services,
     }
     output_config_path.parent.mkdir(parents=True, exist_ok=True)
-    output_config_path.write_text(json.dumps(config_doc, indent=2) + "\n", encoding="utf-8")
+    config_text = json.dumps(config_doc, indent=2) + "\n"
 
-    # Self-validate generated JSON against strict AppConfig schema
-    load_config(output_config_path)
+    # Self-validate generated JSON against the strict AppConfig schema before touching
+    # output_config_path, so a rejected CSV never replaces a working live proxy config.
+    candidate_path = output_config_path.with_name(f".{output_config_path.name}.candidate-{os.getpid()}")
+    try:
+        candidate_path.write_text(config_text, encoding="utf-8")
+        load_config(candidate_path)
+    except ConfigError as exc:
+        raise ConfigError(str(exc).replace(str(candidate_path), str(output_config_path))) from exc
+    finally:
+        candidate_path.unlink(missing_ok=True)
+    output_config_path.write_text(config_text, encoding="utf-8")
 
     emitted_oscar_csv: str | None = None
     if emit_oscar_csv_path is not None and is_oscar_20col:

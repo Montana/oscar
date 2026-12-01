@@ -134,6 +134,42 @@ const BOARD_ITEMS = [
     { repo: 'ORNL/oscar-federation-hub', kind: 'pr', number: 9, targetColumn: 'Done' },
     { repo: 'ORNL/oscar-federation-hub', kind: 'pr', number: 10, targetColumn: 'Done' },
     { repo: 'ORNL/oscar-federation-hub', kind: 'pr', number: 11, targetColumn: 'Done' },
+
+    // Incorporated (v4.0.2 Beignet & Federation Hub v4.0.4-v4.0.6 — Security Hardening, Ed25519 Updates, v3-WP OCR, RS-350, Win PS 5.1 & Native Gradle)
+    { repo: 'ORNL/oscar', kind: 'pr', number: 111, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 112, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 113, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 114, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 115, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-core', kind: 'pr', number: 14, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-addons', kind: 'pr', number: 30, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-addons', kind: 'pr', number: 31, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 75, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 76, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 77, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 64, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-regression', kind: 'pr', number: 43, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-regression', kind: 'pr', number: 44, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-regression', kind: 'pr', number: 45, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-regression', kind: 'pr', number: 46, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-federation-hub', kind: 'pr', number: 12, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-federation-hub', kind: 'pr', number: 13, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-federation-hub', kind: 'pr', number: 14, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-federation-hub', kind: 'pr', number: 15, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-federation-hub', kind: 'pr', number: 16, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-federation-hub', kind: 'pr', number: 17, targetColumn: 'Done' },
+
+    // Incorporated / Final Staging Certification (v4.0.3 — Sparse RAW_TELEMETRY Stream Sets, O(1)/O(log N) Cold Latest, Gateway EML Upload, Sandbox HSTS TLS, cross-spawn CVE & Community PRs #117-#120)
+    { repo: 'ORNL/osh-addons', kind: 'pr', number: 32, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 65, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 67, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 79, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-regression', kind: 'pr', number: 47, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 116, targetColumn: 'In review' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 117, targetColumn: 'In review' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 118, targetColumn: 'In review' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 119, targetColumn: 'In review' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 120, targetColumn: 'In review' },
 ];
 
 function ghGraphql(query, variables = {}) {

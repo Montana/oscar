@@ -630,24 +630,34 @@ cmd_sync() {
     compose ps --status running --services | grep -Fxq postgres ||
         fail 'PostgreSQL container must be running to capture an online backup.'
 
-    local resume_gateway=false resume_oscar=false
+    # Keep EXIT-trap cleanup state in script-level variables (not function-local):
+    # on Linux GNU Bash 4.4+/5.x, a set -e command failure unwinds cmd_sync's
+    # local scope before running the EXIT trap, which would hide local variables.
+    _usb_sync_resume_gateway=false
+    _usb_sync_resume_oscar=false
+    _usb_sync_pg_stage_vol=''
     cleanup_quiesce() {
         local rc=$?
-        if [[ ${resume_oscar:-false} == true || ${resume_gateway:-false} == true ]]; then
+        # A failed base backup, verify, or tar-to-USB must not strand a database-sized staging volume.
+        [[ -z ${_usb_sync_pg_stage_vol:-} ]] || docker volume rm -f "$_usb_sync_pg_stage_vol" >/dev/null 2>&1 || true
+        _usb_sync_pg_stage_vol=''
+        if [[ ${_usb_sync_resume_oscar:-false} == true || ${_usb_sync_resume_gateway:-false} == true ]]; then
             local -a svcs=()
-            [[ ${resume_oscar:-false} == true ]] && svcs+=(oscar)
-            [[ ${resume_gateway:-false} == true ]] && svcs+=(gateway)
+            [[ ${_usb_sync_resume_oscar:-false} == true ]] && svcs+=(oscar)
+            [[ ${_usb_sync_resume_gateway:-false} == true ]] && svcs+=(gateway)
             compose up --detach --no-build --pull never --wait --wait-timeout 240 "${svcs[@]}" >/dev/null 2>&1 || true
+            _usb_sync_resume_oscar=false
+            _usb_sync_resume_gateway=false
         fi
         return "$rc"
     }
     trap cleanup_quiesce EXIT
 
     if [[ $quiesce == true ]]; then
-        compose ps --status running --services | grep -Fxq gateway && resume_gateway=true || true
-        compose ps --status running --services | grep -Fxq oscar && resume_oscar=true || true
-        $resume_gateway && compose stop gateway >/dev/null
-        $resume_oscar && compose stop oscar >/dev/null
+        compose ps --status running --services | grep -Fxq gateway && _usb_sync_resume_gateway=true || true
+        compose ps --status running --services | grep -Fxq oscar && _usb_sync_resume_oscar=true || true
+        $_usb_sync_resume_gateway && compose stop gateway >/dev/null
+        $_usb_sync_resume_oscar && compose stop oscar >/dev/null
     fi
 
     local ts ts_iso rand snap_id work pg_cid lsn epoch_id
@@ -713,15 +723,15 @@ cmd_sync() {
     fi
 
     if [[ $reused_pg_pack != true ]]; then
-        local pg_stage_vol="oscar_usb_pgstage_${rand}"
-        docker volume create "$pg_stage_vol" >/dev/null
+        _usb_sync_pg_stage_vol="oscar_usb_pgstage_${rand}"
+        docker volume create "$_usb_sync_pg_stage_vol" >/dev/null
         docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine --network none --user 0:0 --entrypoint sh \
-            --volume "${pg_stage_vol}:/pgbackup" "$pg_img" -eu -c 'rm -rf /pgbackup/* && chown 999:999 /pgbackup && chmod 0700 /pgbackup'
+            --volume "${_usb_sync_pg_stage_vol}:/pgbackup" "$pg_img" -eu -c 'rm -rf /pgbackup/* && chown 999:999 /pgbackup && chmod 0700 /pgbackup'
         docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine --network "container:$pg_cid" --read-only --cap-drop ALL \
             --cpus=1 --cpu-shares=128 \
             --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev \
             --user 999:999 --entrypoint sh \
-            --volume "${pg_stage_vol}:/pgbackup" \
+            --volume "${_usb_sync_pg_stage_vol}:/pgbackup" \
             --volume "$script_dir/secrets/postgres-bootstrap-password.txt:/run/secrets/pg_pass:ro" \
             "$pg_img" -eu -c '
             PGPASSWORD=$(cat /run/secrets/pg_pass)
@@ -734,16 +744,17 @@ cmd_sync() {
         docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine --network none --read-only --cap-drop ALL --cap-add DAC_READ_SEARCH \
             --cpus=1 --cpu-shares=128 \
             --security-opt no-new-privileges --user 999:999 --entrypoint pg_verifybackup \
-            --volume "${pg_stage_vol}:/pgbackup:ro" \
+            --volume "${_usb_sync_pg_stage_vol}:/pgbackup:ro" \
             "$pg_img" --quiet /pgbackup
         pg_pack_rel="packs/postgres/pg-${snap_id}.tar"
         pg_pack_sha=$(docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine --network none --read-only --security-opt no-new-privileges \
             --cpus=1 --cpu-shares=128 \
             --user 0:0 --entrypoint sh \
-            --volume "${pg_stage_vol}:/pgbackup:ro" \
+            --volume "${_usb_sync_pg_stage_vol}:/pgbackup:ro" \
             --volume "$mount_path:/backup" \
             "$img" -eu -c "mkdir -p '/backup/OSCAR-Backup/packs/postgres' && tar -C /pgbackup -cf '/backup/OSCAR-Backup/${pg_pack_rel}.tmp' . && mv -f '/backup/OSCAR-Backup/${pg_pack_rel}.tmp' '/backup/OSCAR-Backup/${pg_pack_rel}' && sha=\$(sha256sum '/backup/OSCAR-Backup/${pg_pack_rel}' | awk '{print \$1}') && printf '%s  %s\n' \"\$sha\" 'pg-${snap_id}.tar' >'/backup/OSCAR-Backup/${pg_pack_rel}.sha256' && chmod -R a+rX '/backup/OSCAR-Backup/packs/postgres' && printf '%s\n' \"\$sha\"" | tr -d '[:space:]')
-        docker volume rm -f "$pg_stage_vol" >/dev/null 2>&1 || true
+        docker volume rm -f "$_usb_sync_pg_stage_vol" >/dev/null 2>&1 || true
+        _usb_sync_pg_stage_vol=''
         [[ $pg_pack_sha =~ ^[0-9a-f]{64}$ ]] || fail "Failed recording SHA-256 for PostgreSQL pack $pg_pack_rel."
     fi
 
@@ -799,13 +810,13 @@ cmd_sync() {
         --volume "$mount_path:/backup:ro" \
         "$img" /engine.sh verify-snapshot false >/dev/null
 
-    if $resume_oscar || $resume_gateway; then
+    if $_usb_sync_resume_oscar || $_usb_sync_resume_gateway; then
         local -a svcs=()
-        $resume_oscar && svcs+=(oscar)
-        $resume_gateway && svcs+=(gateway)
+        $_usb_sync_resume_oscar && svcs+=(oscar)
+        $_usb_sync_resume_gateway && svcs+=(gateway)
         compose up --detach --no-build --pull never --wait --wait-timeout 240 "${svcs[@]}"
-        resume_oscar=false
-        resume_gateway=false
+        _usb_sync_resume_oscar=false
+        _usb_sync_resume_gateway=false
     fi
     trap - EXIT
     write_agent_status_json >/dev/null 2>&1 || true

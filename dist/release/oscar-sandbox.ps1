@@ -119,12 +119,33 @@ function Get-RemoteSandboxInfo {
     return @{ Domain = $domain; Url = $url }
 }
 
+function Resolve-SandboxTlsFiles {
+    $hostCert = Join-Path $ScriptRoot 'tls\server.crt'
+    $hostKey = Join-Path $ScriptRoot 'tls\server.key'
+    $certItem = if (Test-Path -LiteralPath $hostCert -PathType Leaf) { Get-Item -LiteralPath $hostCert } else { $null }
+    $keyItem = if (Test-Path -LiteralPath $hostKey -PathType Leaf) { Get-Item -LiteralPath $hostKey } else { $null }
+    if ($null -ne $certItem -and $null -ne $keyItem -and
+        (($certItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and
+        (($keyItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and
+        $certItem.Length -gt 0 -and $keyItem.Length -gt 0) {
+        return @{ Cert = $hostCert; Key = $hostKey; UsingHostTls = $true }
+    }
+    return @{
+        Cert = (Join-Path $RuntimeDir 'tls\certificate.pem')
+        Key = (Join-Path $RuntimeDir 'tls\private-key.pem')
+        UsingHostTls = $false
+    }
+}
+
 function Invoke-SandboxCompose {
     param([string[]]$ComposeArgs)
     $ra = Get-RemoteSandboxInfo
+    $tlsFiles = Resolve-SandboxTlsFiles
     $env:OSCAR_VERSION = Get-OscarVersion
     $env:OSCAR_TIMEZONE = Get-EnvFileValue -Key 'OSCAR_TIMEZONE' -DefaultValue 'UTC'
     $env:OSCAR_SANDBOX_RUNTIME_DIR = $RuntimeDir
+    $env:OSCAR_SANDBOX_TLS_CERT_FILE = $tlsFiles.Cert
+    $env:OSCAR_SANDBOX_TLS_KEY_FILE = $tlsFiles.Key
     $env:OSCAR_WEBAUTHN_RP_ID = $ra.Domain
     & docker compose --project-name $SandboxProject --project-directory $ScriptRoot --file (Join-Path $ScriptRoot 'compose.sandbox.yaml') @ComposeArgs
     if ($LASTEXITCODE -ne 0) {
@@ -528,9 +549,12 @@ function Stop-SandboxStack {
         try {
             $ErrorActionPreference = 'Continue'
             $ra = Get-RemoteSandboxInfo
+            $tlsFiles = Resolve-SandboxTlsFiles
             $env:OSCAR_VERSION = Get-OscarVersion
             $env:OSCAR_TIMEZONE = Get-EnvFileValue -Key 'OSCAR_TIMEZONE' -DefaultValue 'UTC'
             $env:OSCAR_SANDBOX_RUNTIME_DIR = $RuntimeDir
+            $env:OSCAR_SANDBOX_TLS_CERT_FILE = $tlsFiles.Cert
+            $env:OSCAR_SANDBOX_TLS_KEY_FILE = $tlsFiles.Key
             $env:OSCAR_WEBAUTHN_RP_ID = $ra.Domain
             & docker compose --project-name $SandboxProject --project-directory $ScriptRoot --file (Join-Path $ScriptRoot 'compose.sandbox.yaml') down -v --remove-orphans 2>$null | Out-Null
         } catch {} finally {
@@ -615,34 +639,40 @@ function Start-SandboxStack {
         }
     }
 
-    # H-9: Always generate a fresh ephemeral self-signed TLS keypair for the
-    # disposable Training Sandbox; NEVER copy production tls\server.key into it.
-    $rawHostCn = Get-EnvFileValue -Key 'OSCAR_HOSTNAME' -DefaultValue 'localhost'
-    $hostCn = ($rawHostCn -replace '[^A-Za-z0-9._:-]', '')
-    if ([string]::IsNullOrWhiteSpace($hostCn)) { $hostCn = 'localhost' }
-    $parsedIp = $null
-    $sanExt = if ([System.Net.IPAddress]::TryParse($hostCn, [ref]$parsedIp)) {
-        "IP:$hostCn,DNS:localhost,IP:127.0.0.1"
-    } else {
-        "DNS:$hostCn,DNS:localhost,IP:127.0.0.1"
+    # H-9: NEVER copy production tls\server.key into the disposable runtime dir.
+    # When operational tls\server.crt + tls\server.key exist, Invoke-SandboxCompose
+    # mounts them read-only directly into the unprivileged Nginx gateway container
+    # so browsers trust :8444 under the portal's HSTS policy without duplicating
+    # key material. Only generate an ephemeral self-signed fallback when absent.
+    $tlsFiles = Resolve-SandboxTlsFiles
+    if (-not $tlsFiles.UsingHostTls) {
+        $rawHostCn = Get-EnvFileValue -Key 'OSCAR_HOSTNAME' -DefaultValue 'localhost'
+        $hostCn = ($rawHostCn -replace '[^A-Za-z0-9._:-]', '')
+        if ([string]::IsNullOrWhiteSpace($hostCn)) { $hostCn = 'localhost' }
+        $parsedIp = $null
+        $sanExt = if ([System.Net.IPAddress]::TryParse($hostCn, [ref]$parsedIp)) {
+            "IP:$hostCn,DNS:localhost,IP:127.0.0.1"
+        } else {
+            "DNS:$hostCn,DNS:localhost,IP:127.0.0.1"
+        }
+        $tlsGen = Invoke-DockerSafe @(
+            'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+            '--tmpfs', '/tmp:rw,noexec,nosuid,nodev', '--workdir', '/', '--user', '0:0',
+            '--entrypoint', 'openssl', '--volume', "${tlsDir}:/out", "oscar:$ver",
+            'req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-days', '7',
+            '-subj', "/CN=$hostCn", '-addext', "subjectAltName=$sanExt",
+            '-keyout', '/out/private-key.pem', '-out', '/out/certificate.pem'
+        )
+        if ($tlsGen.ExitCode -ne 0 -or (-not (Test-Path -LiteralPath (Join-Path $tlsDir 'certificate.pem'))) -or (-not (Test-Path -LiteralPath (Join-Path $tlsDir 'private-key.pem')))) {
+            throw 'Failed generating ephemeral self-signed TLS keypair for Training Sandbox.'
+        }
+        [void](Invoke-DockerSafe @(
+            'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+            '--tmpfs', '/tmp:rw,noexec,nosuid,nodev', '--workdir', '/', '--user', '0:0',
+            '--entrypoint', 'chmod', '--volume', "${tlsDir}:/tls", "oscar:$ver",
+            '0444', '/tls/certificate.pem', '/tls/private-key.pem'
+        ))
     }
-    $tlsGen = Invoke-DockerSafe @(
-        'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-        '--tmpfs', '/tmp:rw,noexec,nosuid,nodev', '--workdir', '/', '--user', '0:0',
-        '--entrypoint', 'openssl', '--volume', "${tlsDir}:/out", "oscar:$ver",
-        'req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-days', '7',
-        '-subj', "/CN=$hostCn", '-addext', "subjectAltName=$sanExt",
-        '-keyout', '/out/private-key.pem', '-out', '/out/certificate.pem'
-    )
-    if ($tlsGen.ExitCode -ne 0 -or (-not (Test-Path -LiteralPath (Join-Path $tlsDir 'certificate.pem'))) -or (-not (Test-Path -LiteralPath (Join-Path $tlsDir 'private-key.pem')))) {
-        throw 'Failed generating ephemeral self-signed TLS keypair for Training Sandbox.'
-    }
-    [void](Invoke-DockerSafe @(
-        'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-        '--tmpfs', '/tmp:rw,noexec,nosuid,nodev', '--workdir', '/', '--user', '0:0',
-        '--entrypoint', 'chmod', '--volume', "${tlsDir}:/tls", "oscar:$ver",
-        '0444', '/tls/certificate.pem', '/tls/private-key.pem'
-    ))
     Protect-OscarSecretPath -Path $tlsDir -DockerUsersAccess 'RX'
     Protect-OscarSecretPath -Path $secretsDir -DockerUsersAccess 'RX'
 
