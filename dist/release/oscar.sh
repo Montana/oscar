@@ -54,7 +54,7 @@ parse_menu_command() {
         ((index += 1))
     done
     [[ $state == plain ]] || { printf 'A quote was not closed.\n' >&2; return 1; }
-    $token_started && menu_args+=("$token")
+    if $token_started; then menu_args+=("$token"); fi
 }
 
 run_menu_command() {
