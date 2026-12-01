@@ -419,7 +419,10 @@ function Invoke-PrepareDrive([string[]]$Tokens) {
 
     Ensure-BackupKey | Out-Null
     $ver = Get-OscarVersion
-    & cmd.exe /c "`"$TarExe`" -C `"$ScriptRoot`" -cf - oscar-usb-backup-engine.sh | docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine -i --network none --read-only --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m --user 0:0 --entrypoint sh oscar:$ver -eu -c `"mkdir -p /tmp/in /tmp/h && tar -C /tmp/in -xf - && bash /tmp/in/oscar-usb-backup-engine.sh write-helpers /tmp/h && tar -C /tmp/h -cf - .`" | `"$TarExe`" -C `"$targetRoot`" -xf -"
+    # A target ending in a backslash (for example R:\ from -DriveLetter) would put \" before the
+    # closing quote, which tar.exe's C runtime reads as a literal quote, swallowing "-xf -".
+    $helperTarget = $targetRoot.TrimEnd('\') + '\.'
+    & cmd.exe /c "`"$TarExe`" -C `"$ScriptRoot`" -cf - oscar-usb-backup-engine.sh | docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine -i --network none --read-only --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m --user 0:0 --entrypoint sh oscar:$ver -eu -c `"mkdir -p /tmp/in /tmp/h && tar -C /tmp/in -xf - && bash /tmp/in/oscar-usb-backup-engine.sh write-helpers /tmp/h && tar -C /tmp/h -cf - .`" | `"$TarExe`" -C `"$helperTarget`" -xf -"
     if ($LASTEXITCODE -ne 0) { Fail 'Failed writing laptop helper scripts onto USB backup drive.' }
 
     Save-UsbConfig $targetRoot $mode $interval $driveLetter $diskNum
@@ -1487,7 +1490,7 @@ function Invoke-Restore([string[]]$Tokens) {
             if (([string]$ev).Trim() -match '^PG_MAJOR=([1-9][0-9]*)$') { $pgMajor = $Matches[1]; break }
         }
         if (-not $pgMajor) { Fail "Could not determine PG_MAJOR from oscar-postgis:$ver" }
-        & cmd.exe /c "type `"$pgTar`" | docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine -i --network none --read-only --security-opt no-new-privileges --user 0:0 -v oscar_postgres_data:/var/lib/postgresql --entrypoint sh oscar:$ver -eu -c `"find /var/lib/postgresql -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && install -d -m 0700 /var/lib/postgresql/$pgMajor /var/lib/postgresql/$pgMajor/docker && tar -C /var/lib/postgresql/$pgMajor/docker --no-same-owner -xf - && [ -f /var/lib/postgresql/$pgMajor/docker/PG_VERSION ] && [ \`"`$(tr -d '[:space:]' </var/lib/postgresql/$pgMajor/docker/PG_VERSION)\`" = '$pgMajor' ] && chown -R 999:999 /var/lib/postgresql && chmod 0700 /var/lib/postgresql /var/lib/postgresql/$pgMajor /var/lib/postgresql/$pgMajor/docker`""
+        & cmd.exe /c "type `"$pgTar`" | docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine -i --network none --read-only --security-opt no-new-privileges --user 0:0 -v oscar_postgres_data:/var/lib/postgresql --entrypoint sh oscar:$ver -eu -c `"find /var/lib/postgresql -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && install -d -m 0700 /var/lib/postgresql/$pgMajor /var/lib/postgresql/$pgMajor/docker && tar -C /var/lib/postgresql/$pgMajor/docker --no-same-owner -xf - && [ -f /var/lib/postgresql/$pgMajor/docker/PG_VERSION ] && grep -qx '$pgMajor' /var/lib/postgresql/$pgMajor/docker/PG_VERSION && chown -R 999:999 /var/lib/postgresql && chmod 0700 /var/lib/postgresql /var/lib/postgresql/$pgMajor /var/lib/postgresql/$pgMajor/docker`""
         if ($LASTEXITCODE -ne 0) { Fail 'Failed extracting PostgreSQL base backup.' }
         & docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine --network none --read-only --cap-drop ALL --security-opt no-new-privileges `
             --user 999:999 --entrypoint /usr/local/bin/oscar-prepare-restore `
