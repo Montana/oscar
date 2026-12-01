@@ -1578,7 +1578,12 @@ cleanup() {
     [[ -n $loop_dev ]] && losetup -d "$loop_dev" 2>/dev/null
     rm -rf -- "$work_dir"
 }
-trap cleanup EXIT HUP INT TERM
+# Cleanup runs on EXIT only. A HUP/INT/TERM trap that just runs cleanup and returns would let
+# the script carry on after Ctrl+C with errexit switched off by the cleanup's "set +e".
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ -z $password_hash ]]; then
     gen_linux_pw=$(generate_random_usb_password)

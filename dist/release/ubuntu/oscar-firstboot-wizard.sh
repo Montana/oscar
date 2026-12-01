@@ -66,7 +66,12 @@ cleanup_wizard() {
     done
     rm -rf -- "$wizard_mount_root" 2>/dev/null || true
 }
-trap cleanup_wizard EXIT HUP INT TERM
+# Cleanup runs on EXIT only. A HUP/INT/TERM trap that just runs cleanup and returns would let
+# the script carry on after Ctrl+C with errexit switched off by the cleanup's "set +e".
+trap cleanup_wizard EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 usage() {
     cat <<'EOF'
