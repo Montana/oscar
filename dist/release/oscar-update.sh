@@ -748,7 +748,8 @@ resolve_signing_pubkey() {
             return 0
         fi
     done
-    return 1
+    # No pinned key: succeed with empty output. A non-zero status means a key exists but is unsafe.
+    return 0
 }
 
 # Detached Ed25519 / minisign cryptographic release signature verification.
@@ -771,7 +772,12 @@ verify_release_signature() {
     local zip_path=$1 work_tmp=$2 dl_url=${3:-} log_file=$4
     local pubkey="" required=false
     is_signed_updates_required && required=true
-    pubkey=$(resolve_signing_pubkey || true)
+    # fail inside resolve_signing_pubkey only exits this command substitution, so an unsafe
+    # pinned key (symlink, not root-owned, writable) must be caught here rather than read as "no key".
+    if ! pubkey=$(resolve_signing_pubkey 2>>"$log_file"); then
+        printf 'ERROR: The pinned release signing public key failed its safety checks; refusing the update.\n' >>"$log_file"
+        return 1
+    fi
     if [[ -z $pubkey ]]; then
         if $required; then
             printf 'ERROR: OSCAR_REQUIRE_SIGNED_UPDATES=true is set, but no root-owned release signing public key was found at secrets/release-signing-pubkey.pem, release-signing-pubkey.pem, or /etc/oscar/release-signing-pubkey.pem.\n' >>"$log_file"
