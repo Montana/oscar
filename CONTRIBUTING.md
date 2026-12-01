@@ -31,3 +31,13 @@ All contributors—including partner engineering teams (such as Botts Innovative
    - Never commit credentials, TLS private keys, `.env` runtime files, internal hostnames/IPs, or generated build outputs.
 5. **Submit a Pull Request** targeting the `ORNL/*` default branch:
    - Protected branch rules require passing GitHub Actions status checks and code-owner review (`@tyronechrisharris`) before merge.
+
+## Testing Branches on the 50-Lane Staging Node
+
+Maintainers with **Write** (or higher) access on `ORNL/oscar` can run automated 50-lane `smoke` or `full` regression tests against the isolated bare-metal staging node directly through GitHub Actions (**no SSH, VPN, or Tailscale access required**):
+
+1. Push your feature or fix branch to `ORNL/oscar`, `ORNL/osh-oakridge-modules`, `ORNL/oscar-viewer`, and/or `ORNL/osh-addons`.
+2. Open **Actions → [Staging 50-Lane Certification (Manual)](https://github.com/ORNL/oscar/actions/workflows/staging-50-lane-certification.yml)** and click **Run workflow** with **`Use workflow from: Branch: main`**.
+3. Set **`deploy_branch=true`**, keep **`rollback_after_test=true`**, and specify at least one named non-default branch in `oscar_ref`, `modules_branch`, `viewer_branch`, or `addons_branch`.
+
+See [Section 5 of `docs/REGRESSION_AND_RELEASE_CERTIFICATION.md`](docs/REGRESSION_AND_RELEASE_CERTIFICATION.md#5-self-contained-50-lane-staging-node--manual-workflow_dispatch-certification) for the full input reference, `gh workflow run` CLI examples, single-queue serialization rules, and redacted report download commands.
