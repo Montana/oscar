@@ -163,7 +163,7 @@ const BOARD_ITEMS = [
     { repo: 'ORNL/osh-addons', kind: 'pr', number: 32, targetColumn: 'Done' },
     { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 65, targetColumn: 'Done' },
     { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 67, targetColumn: 'Done' },
-    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 78, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 79, targetColumn: 'Done' },
     { repo: 'ORNL/oscar-regression', kind: 'pr', number: 47, targetColumn: 'Done' },
     { repo: 'ORNL/oscar', kind: 'pr', number: 116, targetColumn: 'In review' },
     { repo: 'ORNL/oscar', kind: 'pr', number: 117, targetColumn: 'In review' },
