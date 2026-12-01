@@ -861,7 +861,9 @@ function Read-SshKeysFromFiles([string[]]$KeyPaths) {
             }
         }
     }
-    return ,([string[]]$keys.ToArray())
+    # Emit keys one per pipeline object. Both callers collect with @(...); returning the array wrapped
+    # (",$array") made them see a single element and join every key into one authorized-keys line.
+    return [string[]]$keys.ToArray()
 }
 
 function New-RandomUsbPassword([int]$Length = 20) {
