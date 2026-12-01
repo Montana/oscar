@@ -45,6 +45,7 @@ Vehicle OCR is strictly opt-in per lane in **SensorHub Admin -> Lane System -> V
 | **Frames Per Clip (`framesPerVideo`)** | `6` | `1–12` | Uniformly samples keyframes across `12%–88%` of clip duration (skipping tractor entry `0%–10%` and exit `90%–100%`). Default `6` balances rear/side container coverage and latency (`~1.13 s/clip` on Ubuntu 24.04). |
 | **Container Min Confidence (`containerMinConfidence`)** | `0.50` | `0.0–1.0` | Drops non-checksum container candidates below threshold; checksum-valid ISO 6346 containers remain prioritized. |
 | **Plate Min Confidence (`plateMinConfidence`)** | `0.60` | `0.0–1.0` | Drops license-plate candidates below threshold. |
+| **Upright Confidence Before Rotation Retry (`uprightContainerConfidence`)** | `0.85` | `0.0–1.0` | Built-in DBNet upright container confidence required to skip the `180°` retry. Raising this value retries more uncertain upright reads at `180°` independently per lane without changing candidate acceptance, fast-model, or early-stop thresholds. |
 | **Ignore Top / Bottom Band Fraction** | `0.0` / `0.0` | `0.0–0.45` | Masks top/bottom percentage of every sampled frame to exclude burned-in camera timestamps or OSD labels. |
 
 After modifying any lane's **Vehicle OCR** settings in SensorHub Admin, click **Apply Changes**, then **Save** (confirm **Yes** and wait for **SensorHub Configuration Saved**).

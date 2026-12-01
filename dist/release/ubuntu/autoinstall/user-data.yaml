@@ -207,7 +207,7 @@ autoinstall:
         done
         for zf_path in /target/srv/oscar/oscar-*-ubuntu-x86_64-offline-full.zip; do
           [ -f "$zf_path" ] || continue
-          python3 - "$zf_path" <<'PYZ'
+          python3 - "$zf_path" <<"PYZ"
       import os, pathlib, re, stat, sys, zipfile
       dst_root = pathlib.Path("/target/srv/oscar").resolve()
       drive_re = re.compile(r"^[A-Za-z]:")
@@ -284,7 +284,7 @@ autoinstall:
       [Service]
       Type=oneshot
       RemainAfterExit=yes
-      ExecStart=/bin/bash -euc 'umask 077; touch /var/log/oscar-autoprovision.log; chmod 0600 /var/log/oscar-autoprovision.log; /usr/local/bin/oscar-wizard --non-interactive --auto-seed >>/var/log/oscar-autoprovision.log 2>&1'
+      ExecStart=/bin/bash -euc "umask 077; touch /var/log/oscar-autoprovision.log; chmod 0600 /var/log/oscar-autoprovision.log; /usr/local/bin/oscar-wizard --non-interactive --auto-seed >>/var/log/oscar-autoprovision.log 2>&1"
       TimeoutStartSec=1800
 
       [Install]

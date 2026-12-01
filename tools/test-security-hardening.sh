@@ -82,7 +82,9 @@ run_verify_sig() {
         eval "$(sed -n "/^is_signed_updates_required()/,/^}/p" "$script_dir/oscar-update.sh")"
         eval "$(sed -n "/^resolve_signing_pubkey()/,/^}/p" "$script_dir/oscar-update.sh")"
         eval "$(sed -n "/^verify_release_signature()/,/^}/p" "$script_dir/oscar-update.sh")"
-        verify_release_signature "$zip_file" "$wt" "" "$wt/sig.log"
+        # Call it the way oscar-update.sh does (under "if !"), where errexit is suspended.
+        if verify_release_signature "$zip_file" "$wt" "" "$wt/sig.log"; then exit 0; fi
+        exit 1
     ' _ "$c4_deploy" "$zip_arg" "$req_env" "$pub_env"
 }
 
@@ -92,6 +94,14 @@ if run_verify_sig "$c4_zip" false "" >/dev/null 2>&1; then
     fail "Unsigned ZIP was accepted when release-signing-pubkey.pem is provisioned"
 fi
 pass "Unsigned ZIP rejected when release-signing-pubkey.pem is provisioned"
+
+# An unsafe pinned key (here a symlink) MUST fail closed, not be treated as "no key configured"
+ln -sf "$c4_deploy/secrets/release-signing-pubkey.pem" "$c4_deploy/pubkey-link.pem"
+if run_verify_sig "$c4_zip" false "$c4_deploy/pubkey-link.pem" >/dev/null 2>&1; then
+    fail "Unsigned ZIP was accepted when the pinned release signing key is an unsafe symlink"
+fi
+rm -f "$c4_deploy/pubkey-link.pem"
+pass "Unsafe (symlinked) pinned release signing key fails closed"
 
 # Tampered .sig MUST fail
 printf 'tampered-signature-bytes' >"$c4_zip.sig"
@@ -486,9 +496,9 @@ import pathlib, subprocess, sys, yaml
 ud = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 extract_cmd = next(
     c for c in ud["autoinstall"]["late-commands"]
-    if isinstance(c, str) and "<<'PYZ'" in c
+    if isinstance(c, str) and '<<"PYZ"' in c
 )
-snippet = extract_cmd.split("<<'PYZ'\n", 1)[1].split("\nPYZ", 1)[0]
+snippet = extract_cmd.split('<<"PYZ"\n', 1)[1].split("\nPYZ", 1)[0]
 snippet = snippet.replace('pathlib.Path("/target/srv/oscar")', 'pathlib.Path(sys.argv[2])')
 d = pathlib.Path(sys.argv[2])
 for name in ("traversal.zip", "absolute.zip", "symlink.zip"):
