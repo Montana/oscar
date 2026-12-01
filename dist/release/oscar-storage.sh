@@ -1551,17 +1551,18 @@ postgres_volume_major_version() {
                 found=$file_major
                 count=$((count + 1))
             done
+            # A successful upgrade removes .oscar-rollback-<old> once the new release is healthy,
+            # so its presence means an upgrade did not finish, even if the new cluster exists.
+            for rb in /var/lib/postgresql/.oscar-rollback-[0-9]*/docker/PG_VERSION; do
+                [ -f "$rb" ] || continue
+                rb_major=$(tr -d "[:space:]" <"$rb")
+                printf "INTERRUPTED_UPGRADE:%s" "$rb_major"
+                exit 0
+            done
             if [ "$count" -gt 1 ]; then
                 printf "MULTIPLE_CLUSTERS"
             elif [ "$count" -eq 1 ]; then
                 printf "%s" "$found"
-            else
-                for rb in /var/lib/postgresql/.oscar-rollback-[0-9]*/docker/PG_VERSION; do
-                    [ -f "$rb" ] || continue
-                    rb_major=$(tr -d "[:space:]" <"$rb")
-                    printf "INTERRUPTED_UPGRADE:%s" "$rb_major"
-                    exit 0
-                done
             fi
         ')
     printf '%s' "$version"
@@ -1751,6 +1752,10 @@ upgrade_postgres_major_if_needed() {
     if [[ -z $cluster_major ]]; then
         printf 'PostgreSQL data volume is uninitialized; target PostgreSQL %s will initialize on startup.\n' "$target_major"
         return 0
+    fi
+    if [[ $cluster_major == INTERRUPTED_UPGRADE:* ]]; then
+        local interrupted_major=${cluster_major#INTERRUPTED_UPGRADE:}
+        fail "A previous PostgreSQL major-version upgrade did not finish: $data_vol still holds the pre-upgrade PostgreSQL $interrupted_major cluster at /var/lib/postgresql/.oscar-rollback-$interrupted_major. Refusing to continue so OSCAR does not start on an incomplete cluster. If the upgrade did not complete, restore the old cluster (remove the partial /var/lib/postgresql/$target_major and rename .oscar-rollback-$interrupted_major back to $interrupted_major) and rerun the update; if the upgraded cluster is complete and only cleanup failed, remove .oscar-rollback-$interrupted_major."
     fi
     [[ $cluster_major =~ ^[1-9][0-9]*$ ]] ||
         fail "PostgreSQL data volume contains an invalid or inconsistent versioned cluster layout: $cluster_major"

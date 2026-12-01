@@ -1821,17 +1821,18 @@ for ver_file in /var/lib/postgresql/[0-9]*/docker/PG_VERSION; do
     found=$file_major
     count=$((count + 1))
 done
+# A successful upgrade removes .oscar-rollback-<old> once the new release is healthy,
+# so its presence means an upgrade did not finish, even if the new cluster exists.
+for rb in /var/lib/postgresql/.oscar-rollback-[0-9]*/docker/PG_VERSION; do
+    [ -f "$rb" ] || continue
+    rb_major=$(tr -d '[:space:]' <"$rb")
+    printf 'INTERRUPTED_UPGRADE:%s' "$rb_major"
+    exit 0
+done
 if [ "$count" -gt 1 ]; then
     printf 'MULTIPLE_CLUSTERS'
 elif [ "$count" -eq 1 ]; then
     printf '%s' "$found"
-else
-    for rb in /var/lib/postgresql/.oscar-rollback-[0-9]*/docker/PG_VERSION; do
-        [ -f "$rb" ] || continue
-        rb_major=$(tr -d '[:space:]' <"$rb")
-        printf 'INTERRUPTED_UPGRADE:%s' "$rb_major"
-        exit 0
-    done
 fi
 '@
     $out = @(Get-DockerShellInputOutput $probe @(
@@ -1964,6 +1965,10 @@ function Invoke-PostgresMajorUpgradeIfNeeded {
     if (-not $clusterMajor) {
         Write-Host "PostgreSQL data volume is uninitialized; target PostgreSQL $targetMajor will initialize on startup."
         return $null
+    }
+    if ($clusterMajor -like 'INTERRUPTED_UPGRADE:*') {
+        $interruptedMajor = $clusterMajor.Substring('INTERRUPTED_UPGRADE:'.Length)
+        Fail "A previous PostgreSQL major-version upgrade did not finish: oscar_postgres_data still holds the pre-upgrade PostgreSQL $interruptedMajor cluster at /var/lib/postgresql/.oscar-rollback-$interruptedMajor. Refusing to continue so OSCAR does not start on an incomplete cluster. If the upgrade did not complete, restore the old cluster (remove the partial /var/lib/postgresql/$targetMajor and rename .oscar-rollback-$interruptedMajor back to $interruptedMajor) and rerun the update; if the upgraded cluster is complete and only cleanup failed, remove .oscar-rollback-$interruptedMajor."
     }
     if ($clusterMajor -notmatch '^[1-9][0-9]*$') {
         Fail "PostgreSQL data volume contains an invalid or inconsistent versioned cluster layout: $clusterMajor"
