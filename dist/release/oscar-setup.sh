@@ -41,6 +41,7 @@ hostname_value=''
 timezone_value=''
 port_value=443
 tls_mode='self-signed'
+tls_mode_explicit=false
 certificate_path=''
 private_key_path=''
 tls_sans=()
@@ -119,7 +120,7 @@ while (($#)); do
         --hostname) hostname_value=${2:?missing hostname}; shift 2 ;;
         --timezone) timezone_value=${2:?missing timezone}; shift 2 ;;
         --port) port_value=${2:?missing port}; shift 2 ;;
-        --tls-mode) tls_mode=${2:?missing TLS mode}; shift 2 ;;
+        --tls-mode) tls_mode=${2:?missing TLS mode}; tls_mode_explicit=true; shift 2 ;;
         --certificate) certificate_path=${2:?missing certificate path}; shift 2 ;;
         --private-key) private_key_path=${2:?missing private-key path}; shift 2 ;;
         --tls-san) tls_sans+=("${2:?missing TLS subject alternative name}"); shift 2 ;;
@@ -342,6 +343,38 @@ resolve_tls_sans() {
         for explicit in "${requested_sans[@]}"; do append_unique_tls_san "$explicit"; done
     fi
     if [[ $tls_mode == self-signed ]] && $auto_network_sans; then detect_network_tls_sans; fi
+}
+
+# Prints "self-issued", "ca-issued", or "unknown" for tls/server.crt (the first certificate
+# in the file, so an imported leaf+chain bundle reports on the leaf).
+tls_certificate_issuer_kind() {
+    local names subject issuer
+    names=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --tmpfs /tmp:rw,noexec,nosuid,nodev --workdir / --user 0:0 --entrypoint openssl --volume "$script_dir/tls:/tls:ro" "$(oscar_image)" \
+        x509 -in /tls/server.crt -noout -subject -issuer -nameopt RFC2253 2>/dev/null) || { printf 'unknown'; return 0; }
+    subject=$(sed -n 's/^subject= *//p' <<<"$names")
+    issuer=$(sed -n 's/^issuer= *//p' <<<"$names")
+    if [[ -z $subject || -z $issuer ]]; then
+        printf 'unknown'
+    elif [[ $subject == "$issuer" ]]; then
+        printf 'self-issued'
+    else
+        printf 'ca-issued'
+    fi
+}
+
+# Lists the resolved TLS names that tls/server.crt does not cover (same check as initialize_tls).
+tls_names_not_covered() {
+    local san_value name_check
+    for san_value in "${resolved_tls_sans[@]}"; do
+        name_check=-checkhost
+        is_ip_address "$san_value" && name_check=-checkip
+        docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev --workdir / --user 0:0 --entrypoint sh --volume "$script_dir/tls:/tls:ro" "$(oscar_image)" -eu -c '
+            output=$(openssl x509 -in /tls/server.crt -noout "$1" "$2")
+            case $output in *" does match certificate") ;; *) exit 1 ;; esac
+        ' tls-name-check "$name_check" "$san_value" >/dev/null 2>&1 || printf '%s\n' "$san_value"
+    done
 }
 
 tls_san_extension() {
@@ -1735,6 +1768,19 @@ case "$command_name" in
         port_value=$(get_env_value OSCAR_HTTPS_PORT)
         port_value=${port_value:-443}
         resolve_tls_sans "$hostname_value"
+        # Without an explicit --tls-mode this command defaults to self-signed, and apply-site-network,
+        # stage-site-network and the first-boot wizard call it that way. Never let that silently replace
+        # a certificate issued by the site's own CA, which every client has been told to trust.
+        if ! $tls_mode_explicit && [[ $(tls_certificate_issuer_kind) == ca-issued ]]; then
+            mapfile -t uncovered_tls_names < <(tls_names_not_covered)
+            printf 'Keeping the existing CA-issued certificate in %s; refresh-tls will not replace it with a self-signed one.\n' "$script_dir/tls/server.crt"
+            if ((${#uncovered_tls_names[@]})); then
+                printf 'WARNING: it does not cover: %s. Clients using those addresses will see a certificate warning.\n' "${uncovered_tls_names[*]}" >&2
+            fi
+            printf 'To replace it, reissue it from your CA and run: sudo bash oscar.sh refresh-tls --tls-mode import --certificate FILE --private-key FILE\n'
+            printf 'To switch this node to a self-signed certificate instead, run: sudo bash oscar.sh refresh-tls --tls-mode self-signed\n'
+            exit 0
+        fi
         tls_backup_tmp=$(mktemp -d "${TMPDIR:-/tmp}/oscar-tls-refresh.XXXXXX")
         chmod 0700 "$tls_backup_tmp"
         cp -f "$script_dir/tls/server.crt" "$tls_backup_tmp/server.crt"
