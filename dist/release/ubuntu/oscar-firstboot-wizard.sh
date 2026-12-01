@@ -568,9 +568,18 @@ apply_bench_isolation_guard() {
 }
 
 disable_restored_tunnel_for_bench() {
-    local ra_env
-    for ra_env in "$release_dir/../oscar-storage/remote-access/tunnel.env" "$storage_root/remote-access/tunnel.env"; do
-        if [[ -n ${ra_env:-} && -f "$ra_env" ]]; then
+    # Mirror resolve_remote_access_dir in oscar-remote-access.sh: the restored deployment keeps
+    # remote-access state beside OSCAR_ARCHIVE_DIR when that is an absolute path.
+    local ra_env archive_dir=''
+    local -a ra_envs=("$release_dir/../oscar-storage/remote-access/tunnel.env")
+    if [[ -f "$release_dir/.env" ]]; then
+        archive_dir=$(awk -F= '$1 == "OSCAR_ARCHIVE_DIR" { print substr($0, index($0, "=") + 1); exit }' "$release_dir/.env" | tr -d '\r')
+    fi
+    if [[ $archive_dir == /* ]]; then
+        ra_envs+=("$(dirname "$archive_dir")/remote-access/tunnel.env")
+    fi
+    for ra_env in "${ra_envs[@]}"; do
+        if [[ -f "$ra_env" ]]; then
             sed -i -e 's/^TUNNEL_ENABLED=.*/TUNNEL_ENABLED=false/' "$ra_env" 2>/dev/null || true
         fi
     done
@@ -922,7 +931,7 @@ case "$mode_val" in
 
         if [[ ! -f "$release_dir/.env" ]]; then
             local_hn=${hostname_val:-$(hostname 2>/dev/null || echo oscar-host)}
-            local -a init_args=(init --hostname "$local_hn" --port "$port_val")
+            init_args=(init --hostname "$local_hn" --port "$port_val")
             $non_interactive && init_args+=(--non-interactive)
             seed_preencoded_oscar_admin_password
             info "Initializing fresh OSCAR deployment ($local_hn)..."
@@ -963,7 +972,7 @@ case "$mode_val" in
             fi
         fi
         local_hn=${hostname_val:-$(hostname 2>/dev/null || echo oscar-host)}
-        local -a init_args=(init --hostname "$local_hn" --port "$port_val")
+        init_args=(init --hostname "$local_hn" --port "$port_val")
         $non_interactive && init_args+=(--non-interactive)
         seed_preencoded_oscar_admin_password
         bash "$release_dir/oscar.sh" "${init_args[@]}"
