@@ -727,7 +727,9 @@ function Invoke-Sync([string[]]$Tokens) {
             if (-not [string]::IsNullOrWhiteSpace($env:OSCAR_USB_FULL_STATE_SCAN_INTERVAL_SECONDS) -and $env:OSCAR_USB_FULL_STATE_SCAN_INTERVAL_SECONDS -match '^[0-9]+$') {
                 $fullScanIntervalSec = [long]$env:OSCAR_USB_FULL_STATE_SCAN_INTERVAL_SECONDS
             }
-            $nowEpochSec = [long][Math]::Floor(([DateTime]::UtcNow - [DateTime]'1970-01-01T00:00:00Z').TotalSeconds)
+            # A [DateTime] cast of a '...Z' string yields local time, which skews the epoch by the host's UTC offset.
+            $scanEpochOrigin = New-Object DateTime(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+            $nowEpochSec = [long][Math]::Floor(([DateTime]::UtcNow - $scanEpochOrigin).TotalSeconds)
             $lastFullEpoch = 0L
             $lastIncEpoch = 0L
             if (Test-Path -LiteralPath $fullScanMarkerFile -PathType Leaf) {
@@ -1327,8 +1329,14 @@ function Invoke-Restore([string[]]$Tokens) {
 
     $ver = Get-OscarVersion
     $offlineTar = Join-Path $ScriptRoot 'offline-images.tar'
-    & docker image inspect "oscar:$ver" 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0 -and (Test-Path -LiteralPath $offlineTar)) {
+    # Windows PowerShell 5.1 turns stderr from a failing native command into a terminating error under 'Stop'.
+    $prevInspect = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $imageInspectExit = 1
+    try {
+        & docker image inspect "oscar:$ver" *> $null
+        $imageInspectExit = $LASTEXITCODE
+    } catch {} finally { $ErrorActionPreference = $prevInspect }
+    if ($imageInspectExit -ne 0 -and (Test-Path -LiteralPath $offlineTar)) {
         Write-Heading 'Loading offline container images on replacement host'
         & docker load --input $offlineTar | Out-Null
     }
@@ -1381,7 +1389,8 @@ function Invoke-Restore([string[]]$Tokens) {
         }
 
         foreach ($vol in @('oscar_oscar_state', 'oscar_postgres_data')) {
-            & docker volume rm -f $vol 2>$null | Out-Null
+            $prevVolRm = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            try { & docker volume rm -f $vol *> $null } catch {} finally { $ErrorActionPreference = $prevVolRm }
             & docker volume create --label "com.botts.oscar.deployment-id=$restoredDepId" $vol | Out-Null
         }
         if (-not (Test-Path -LiteralPath $targetArchive)) {

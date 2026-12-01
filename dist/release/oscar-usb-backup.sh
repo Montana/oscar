@@ -630,9 +630,11 @@ cmd_sync() {
     compose ps --status running --services | grep -Fxq postgres ||
         fail 'PostgreSQL container must be running to capture an online backup.'
 
-    local resume_gateway=false resume_oscar=false
+    local resume_gateway=false resume_oscar=false pg_stage_vol=''
     cleanup_quiesce() {
         local rc=$?
+        # A failed base backup, verify, or tar-to-USB must not strand a database-sized staging volume.
+        [[ -z ${pg_stage_vol:-} ]] || docker volume rm -f "$pg_stage_vol" >/dev/null 2>&1 || true
         if [[ ${resume_oscar:-false} == true || ${resume_gateway:-false} == true ]]; then
             local -a svcs=()
             [[ ${resume_oscar:-false} == true ]] && svcs+=(oscar)
@@ -713,7 +715,7 @@ cmd_sync() {
     fi
 
     if [[ $reused_pg_pack != true ]]; then
-        local pg_stage_vol="oscar_usb_pgstage_${rand}"
+        pg_stage_vol="oscar_usb_pgstage_${rand}"
         docker volume create "$pg_stage_vol" >/dev/null
         docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine --network none --user 0:0 --entrypoint sh \
             --volume "${pg_stage_vol}:/pgbackup" "$pg_img" -eu -c 'rm -rf /pgbackup/* && chown 999:999 /pgbackup && chmod 0700 /pgbackup'
@@ -744,6 +746,7 @@ cmd_sync() {
             --volume "$mount_path:/backup" \
             "$img" -eu -c "mkdir -p '/backup/OSCAR-Backup/packs/postgres' && tar -C /pgbackup -cf '/backup/OSCAR-Backup/${pg_pack_rel}.tmp' . && mv -f '/backup/OSCAR-Backup/${pg_pack_rel}.tmp' '/backup/OSCAR-Backup/${pg_pack_rel}' && sha=\$(sha256sum '/backup/OSCAR-Backup/${pg_pack_rel}' | awk '{print \$1}') && printf '%s  %s\n' \"\$sha\" 'pg-${snap_id}.tar' >'/backup/OSCAR-Backup/${pg_pack_rel}.sha256' && chmod -R a+rX '/backup/OSCAR-Backup/packs/postgres' && printf '%s\n' \"\$sha\"" | tr -d '[:space:]')
         docker volume rm -f "$pg_stage_vol" >/dev/null 2>&1 || true
+        pg_stage_vol=''
         [[ $pg_pack_sha =~ ^[0-9a-f]{64}$ ]] || fail "Failed recording SHA-256 for PostgreSQL pack $pg_pack_rel."
     fi
 
