@@ -2943,9 +2943,27 @@ archive_verify() (
     require_configured
     local partial_mode=${1:-allow-recent-partials} failures=0 row_type generation kind object_count object_state
     local relative expected generation_object_path generation_sha generation_manifest_path
-    local actual path catalog_sql catalog_snapshot catalog_after scratch
+    local actual path catalog_sql catalog_snapshot catalog_after scratch has_stream_set schema_count_sql
     [[ $partial_mode == allow-recent-partials || $partial_mode == reject-partials ]] ||
         fail "Unknown archive verification partial mode: $partial_mode"
+    has_stream_set=$(psql_admin --tuples-only --no-align --command \
+        "SELECT (to_regclass(current_schema()||'.oscar_archive_stream_set') IS NOT NULL)::int;" 2>/dev/null | tr -d '[:space:]' || true)
+    if [[ $has_stream_set == 1 ]]; then
+        schema_count_sql="CASE WHEN g.telemetry_stream_set_id IS NOT NULL
+                         THEN coalesce((SELECT CASE WHEN cardinality(ss.datastream_ids) > 0
+                                                     AND cardinality(ss.datastream_ids) = cardinality(ss.schema_sha256s)
+                                                     AND NOT EXISTS (SELECT 1 FROM oscar_archive_schema schema_row
+                                                                      WHERE schema_row.generation_id=g.id
+                                                                        AND NOT (schema_row.datastream_id = ANY (ss.datastream_ids)))
+                                                    THEN cardinality(ss.datastream_ids)::text ELSE '0' END
+                                          FROM oscar_archive_stream_set ss
+                                         WHERE ss.id=g.telemetry_stream_set_id), '0')
+                         ELSE (SELECT count(*)::text FROM oscar_archive_schema schema_row
+                                WHERE schema_row.generation_id=g.id) END"
+    else
+        schema_count_sql="(SELECT count(*)::text FROM oscar_archive_schema schema_row
+                      WHERE schema_row.generation_id=g.id)"
+    fi
     catalog_sql="WITH required(kind) AS (VALUES ('OBSERVATIONS_PARQUET'),('GENERATION_MANIFEST'),('DATASTREAM_SCHEMAS')),
          required_rows AS (
              SELECT 'REQUIRED'::text row_type, g.id::text generation_id, required.kind,
@@ -2982,8 +3000,7 @@ archive_verify() (
                                            WHERE block.generation_id=g.id
                                              AND block.min_id=g.min_id AND block.max_id=g.max_id)
                          THEN 'MATCH' ELSE 'MISMATCH' END,
-                    (SELECT count(*)::text FROM oscar_archive_schema schema_row
-                      WHERE schema_row.generation_id=g.id),
+                    $schema_count_sql,
                     ''::text, coalesce(g.object_path,''), coalesce(g.sha256,''),
                     coalesce(g.manifest_path,'')
                FROM oscar_archive_generation g
