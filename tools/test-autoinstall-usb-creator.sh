@@ -60,6 +60,74 @@ grep -Fq '"StrongLuksDiskPass!2026"' "$work_dir/rendered-user-data.yaml"
 grep -Fq 'allow-pw: false' "$work_dir/rendered-user-data.yaml"
 grep -Fq 'PasswordAuthentication no' "$work_dir/rendered-user-data.yaml"
 grep -Fq 'oscar-autoprovision.service' "$work_dir/rendered-user-data.yaml"
+# Curtin runs each string late-command with sh -c. Replay the ones that wrap a script in
+# bash -euc '...' against recording stubs: the outer shell must hand exactly one intact
+# script to bash/curtin and run nothing itself, the script must parse as bash, and the
+# offline-bundle extractor heredoc must reach python3 as valid Python.
+python3 - "$work_dir/rendered-user-data.yaml" "$work_dir/late-command-stubs" <<'PY'
+import os, pathlib, re, stat, subprocess, sys
+
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+start = next(i for i, l in enumerate(lines) if l.strip() == "late-commands:")
+base = len(lines[start]) - len(lines[start].lstrip())
+commands, i = [], start + 1
+while i < len(lines):
+    line = lines[i]
+    if line.strip() and len(line) - len(line.lstrip()) <= base:
+        break
+    item = re.match(r"^(\s*)- \|\s*$", line)
+    i += 1
+    if not item:
+        continue
+    body, indent = [], None
+    while i < len(lines):
+        cur = lines[i]
+        if cur.strip():
+            cur_indent = len(cur) - len(cur.lstrip())
+            if cur_indent <= len(item.group(1)):
+                break
+            indent = cur_indent if indent is None else indent
+        body.append(cur[indent:] if indent is not None and cur.strip() else "")
+        i += 1
+    commands.append("\n".join(body).rstrip("\n") + "\n")
+
+nested = [c for c in commands if re.match(r"(bash -euc|curtin in-target .*-- bash -euc) '", c)]
+assert len(nested) >= 2, f"expected the offline-bundle and first-boot wizard late-commands, found {len(nested)}"
+
+stub_dir = pathlib.Path(sys.argv[2])
+stub_dir.mkdir()
+for name in ("bash", "curtin", "touch", "chmod", "mkdir", "ln", "cat"):
+    stub = stub_dir / name
+    stub.write_text('#!/bin/sh\nprintf "%s\\n" "$(basename "$0")" >>"$STUB_LOG"\n'
+                    'for a in "$@"; do last=$a; done\nprintf "%s" "$last" >"$STUB_LAST"\n')
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+log, last = stub_dir / "calls.log", stub_dir / "last-arg"
+extract_script = None
+for cmd in nested:
+    log.write_text("")
+    env = dict(os.environ, PATH=f"{stub_dir}:/usr/bin:/bin", STUB_LOG=str(log), STUB_LAST=str(last))
+    res = subprocess.run(["/bin/sh", "-c", cmd], env=env, capture_output=True, text=True)
+    calls = log.read_text().split()
+    assert res.returncode == 0 and calls in (["bash"], ["curtin"]), (
+        f"late-command does not reach its inner shell as one script (calls={calls}, rc={res.returncode}, "
+        f"stderr={res.stderr.strip()[:200]!r}): {cmd.splitlines()[0]!r}")
+    inner = last.read_text()
+    syntax = subprocess.run(["bash", "-n"], input=inner, capture_output=True, text=True)
+    assert syntax.returncode == 0, f"late-command script is not valid bash: {syntax.stderr.strip()}"
+    if "python3 - " in inner and "PYZ" in inner:
+        extract_script = inner
+assert extract_script is not None, "offline-bundle extractor late-command not found"
+
+# Run the heredoc through bash with cat in place of python3, so the check sees the text
+# python3 really receives, including any heredoc expansion.
+script_lines = extract_script.splitlines()
+first = next(n for n, l in enumerate(script_lines) if l.lstrip().startswith("python3 - ") and "PYZ" in l)
+term = next(n for n in range(first + 1, len(script_lines)) if script_lines[n] == "PYZ")
+heredoc = "\n".join([re.sub(r"python3 - \S+", "cat", script_lines[first], count=1)]
+                    + script_lines[first + 1:term + 1]) + "\n"
+snippet = subprocess.run(["bash", "-c", heredoc], capture_output=True, text=True, check=True).stdout
+compile(snippet, "user-data.yaml:offline-bundle-extractor", "exec")
+PY
 if grep -Fq 'NOPASSWD:ALL' "$work_dir/rendered-user-data.yaml"; then
     printf 'FAIL: NOPASSWD:ALL must be omitted when --require-sudo-password is set.\n' >&2
     exit 1
