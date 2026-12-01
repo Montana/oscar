@@ -453,9 +453,9 @@ import pathlib, subprocess, sys, yaml
 ud = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 extract_cmd = next(
     c for c in ud["autoinstall"]["late-commands"]
-    if isinstance(c, str) and "<<'PYZ'" in c
+    if isinstance(c, str) and '<<"PYZ"' in c
 )
-snippet = extract_cmd.split("<<'PYZ'\n", 1)[1].split("\nPYZ", 1)[0]
+snippet = extract_cmd.split('<<"PYZ"\n', 1)[1].split("\nPYZ", 1)[0]
 snippet = snippet.replace('pathlib.Path("/target/srv/oscar")', 'pathlib.Path(sys.argv[2])')
 d = pathlib.Path(sys.argv[2])
 for name in ("traversal.zip", "absolute.zip", "symlink.zip"):
