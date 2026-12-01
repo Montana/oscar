@@ -2323,7 +2323,10 @@ verify_backup() {
     require_local_image "$image"
     require_local_image "$pg_image"
     verify_checksum_hmac "$root" "$image"
-    validate_backup_manifest_inventory "$root"
+    # Explicit "|| fail" on every step that reports failure only through its exit status:
+    # cleanup calls verify_backup inside "( ... ) || return 10", where errexit is suspended,
+    # so a bare failing step would otherwise be skipped and the backup accepted.
+    validate_backup_manifest_inventory "$root" || fail 'Backup file inventory does not match SHA256SUMS.'
     while IFS= read -r line || [[ -n $line ]]; do
         [[ ${line:64:4} == '  ./' ]] || fail "Invalid checksum entry: $line"
         expected_hash=${line:0:64}
@@ -2361,9 +2364,11 @@ verify_backup() {
     # without granting write access or weakening the backup on the host.
     docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
         --cap-add DAC_READ_SEARCH --workdir / --user 0:0 --entrypoint pg_verifybackup \
-        --volume "$root/postgres:/backup:ro" "$pg_image" /backup
-    validate_release_config_archive "$root" "$image"
-    validate_backup_archive_members "$root" "$image" "$epoch_schema_version"
+        --volume "$root/postgres:/backup:ro" "$pg_image" /backup ||
+        fail 'pg_verifybackup rejected the PostgreSQL base backup.'
+    validate_release_config_archive "$root" "$image" || fail 'Backup release-config archive failed validation.'
+    validate_backup_archive_members "$root" "$image" "$epoch_schema_version" ||
+        fail 'Backup archive members failed validation.'
     validate_image_inventory "$root" false
     epoch_id=$(awk -F'"' '/"backupEpochId"/ {print $4; exit}' "$root/epoch.json")
     epoch_version=$(backup_epoch_version "$root")
