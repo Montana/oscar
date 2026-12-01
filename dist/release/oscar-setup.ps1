@@ -2236,7 +2236,8 @@ try {
                 Enable-StorageDatabaseFeatures
                 Complete-PendingFreshInit
                 if ($env:OSCAR_KEEP_BOOTSTRAP_SECRET -cne 'true') {
-                    Write-SecretFile $adminSecretPath '# CONSUMED_AT_INIT: Initial bootstrap password hashed into OSCAR state; manage accounts in OSCAR Viewer -> Users & Access.'
+                    # Write-SecretFile never replaces an existing file, so overwrite the bootstrap password in place.
+                    [System.IO.File]::WriteAllText($adminSecretPath, '# CONSUMED_AT_INIT: Initial bootstrap password hashed into OSCAR state; manage accounts in OSCAR Viewer -> Users & Access.', $Utf8NoBom)
                     Protect-DeploymentFiles
                 }
                 $usbScript = Join-Path $ScriptRoot 'oscar-usb-backup.ps1'

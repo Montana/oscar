@@ -717,6 +717,14 @@ write_secret() {
     fi
 }
 
+# write_secret never replaces an existing file, so it cannot scrub the bootstrap password.
+# Overwrite in place rather than rename: the running oscar container bind-mounts this file.
+consume_bootstrap_admin_secret() {
+    local path="$script_dir/secrets/oscar-admin-password.txt"
+    [[ -f $path && ! -L $path ]] || fail "Deployment credential file is unsafe: $path"
+    printf '%s' '# CONSUMED_AT_INIT: Initial bootstrap password hashed into OSCAR state; manage accounts in OSCAR Viewer -> Users & Access.' >"$path"
+}
+
 assert_safe_creatable_directory_path() {
     local value=$1 remainder=${1#/} current='' component
     IFS='/' read -r -a components <<<"$remainder"
@@ -1648,7 +1656,7 @@ case "$command_name" in
             finalize_pending_fresh_init
             harden_runtime_config_permissions
             if [[ ${OSCAR_KEEP_BOOTSTRAP_SECRET:-false} != true ]]; then
-                write_secret "$script_dir/secrets/oscar-admin-password.txt" '# CONSUMED_AT_INIT: Initial bootstrap password hashed into OSCAR state; manage accounts in OSCAR Viewer -> Users & Access.'
+                consume_bootstrap_admin_secret
                 protect_deployment_files
             fi
             [[ -f "$script_dir/oscar-usb-backup.sh" ]] && bash "$script_dir/oscar-usb-backup.sh" install-agent >/dev/null 2>&1 || true
@@ -1732,7 +1740,9 @@ case "$command_name" in
         cp -f "$script_dir/tls/server.crt" "$tls_backup_tmp/server.crt"
         cp -f "$script_dir/tls/server.key" "$tls_backup_tmp/server.key"
         rm -f "$script_dir/tls/server.crt" "$script_dir/tls/server.key"
-        if ! initialize_tls "$hostname_value"; then
+        # Subshell: initialize_tls reports errors through fail (exit 1), which would otherwise
+        # end the whole script here and skip restoring the previous certificate and key.
+        if ! (initialize_tls "$hostname_value"); then
             cp -f "$tls_backup_tmp/server.crt" "$script_dir/tls/server.crt"
             cp -f "$tls_backup_tmp/server.key" "$script_dir/tls/server.key"
             protect_deployment_files
