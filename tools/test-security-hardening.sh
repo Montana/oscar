@@ -277,11 +277,15 @@ pass "oscar-usb-backup.sh rejected symlinked request.json and atomically replace
 # 3. C-6 & H-9: Windows PowerShell injection/ACL hardening + Sandbox ephemeral TLS
 # ------------------------------------------------------------------------------
 echo "--- [C-6 & H-9] Sandbox ephemeral TLS & Windows PowerShell hardening ---"
-# 3a. Sandbox generates fresh ephemeral TLS keypair (never copies production server.key)
+# 3a. Sandbox TLS: NEVER copy production server.key into disposable runtime dir;
+# mount host tls/server.{crt,key} read-only directly into Nginx gateway when
+# present (preventing HSTS lockout on :8444), and generate an ephemeral keypair
+# fallback when no deployment TLS exists.
 h9_dir="$work_dir/h9"
 h9_deploy="$h9_dir/deploy"
 h9_rt="$h9_dir/runtime"
-mkdir -p "$h9_deploy/tls" "$h9_deploy/secrets" "$h9_rt"
+h9_rt_ephem="$h9_dir/runtime-ephem"
+mkdir -p "$h9_deploy/tls" "$h9_deploy/secrets" "$h9_rt" "$h9_rt_ephem"
 openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout "$h9_deploy/tls/server.key" -out "$h9_deploy/tls/server.crt" \
     -days 30 -subj "/CN=prod.example.invalid" >/dev/null 2>&1
@@ -293,18 +297,47 @@ bash -c '
     fail() { printf "ERR: %s\n" "$*" >&2; exit 1; }
     oscar_version() { printf "4.0.1"; }
     eval "$(sed -n "/^env_value()/,/^}/p" "$script_dir/oscar-sandbox.sh")"
+    eval "$(sed -n "/^resolve_sandbox_tls_files()/,/^}/p" "$script_dir/oscar-sandbox.sh")"
     eval "$(sed -n "/^prepare_sandbox_secrets_and_tls()/,/^}/p" "$script_dir/oscar-sandbox.sh")"
     prepare_sandbox_secrets_and_tls "SandboxTestPass!2026"
+    resolve_sandbox_tls_files
+    [[ $sandbox_tls_cert_file == "$script_dir/tls/server.crt" ]] || fail "Expected host server.crt mount, got $sandbox_tls_cert_file"
+    [[ $sandbox_tls_key_file == "$script_dir/tls/server.key" ]] || fail "Expected host server.key mount, got $sandbox_tls_key_file"
 ' _ "$h9_deploy" "$h9_rt"
-[[ -s "$h9_rt/tls/private-key.pem" && -s "$h9_rt/tls/certificate.pem" ]] || fail "Sandbox failed to generate ephemeral TLS keypair"
-if cmp -s "$h9_deploy/tls/server.key" "$h9_rt/tls/private-key.pem"; then
-    fail "Sandbox copied production tls/server.key instead of generating ephemeral keypair!"
-fi
-if cmp -s "$h9_deploy/tls/server.crt" "$h9_rt/tls/certificate.pem"; then
-    fail "Sandbox copied production tls/server.crt instead of generating ephemeral certificate!"
-fi
-openssl x509 -in "$h9_rt/tls/certificate.pem" -noout -subject | grep -Fq 'prod.example.invalid' || fail "Ephemeral sandbox cert missing expected CN"
-pass "oscar-sandbox.sh generates fresh ephemeral TLS keypair distinct from production server.key"
+[[ ! -e "$h9_rt/tls/private-key.pem" && ! -e "$h9_rt/tls/certificate.pem" ]] || fail "Sandbox must NEVER copy production tls/server.{crt,key} into disposable runtime dir!"
+
+# Fallback case: without host tls/server.{crt,key}, sandbox generates a fresh ephemeral keypair
+h9_ephem_deploy="$h9_dir/deploy-ephem"
+mkdir -p "$h9_ephem_deploy/secrets"
+cp "$repo_root/dist/release/oscar-sandbox.sh" "$h9_ephem_deploy/oscar-sandbox.sh"
+printf 'OSCAR_VERSION=4.0.1\nOSCAR_HOSTNAME=prod.example.invalid\n' >"$h9_ephem_deploy/.env"
+bash -c '
+    set -euo pipefail
+    script_dir=$1; runtime_dir=$2; prod_state_volume=nonexistent_vol_for_test
+    fail() { printf "ERR: %s\n" "$*" >&2; exit 1; }
+    oscar_version() { printf "4.0.1"; }
+    eval "$(sed -n "/^env_value()/,/^}/p" "$script_dir/oscar-sandbox.sh")"
+    eval "$(sed -n "/^resolve_sandbox_tls_files()/,/^}/p" "$script_dir/oscar-sandbox.sh")"
+    eval "$(sed -n "/^prepare_sandbox_secrets_and_tls()/,/^}/p" "$script_dir/oscar-sandbox.sh")"
+    prepare_sandbox_secrets_and_tls "SandboxTestPass!2026"
+    resolve_sandbox_tls_files
+    [[ $sandbox_tls_cert_file == "$runtime_dir/tls/certificate.pem" ]] || fail "Expected ephemeral cert fallback"
+    [[ $sandbox_tls_key_file == "$runtime_dir/tls/private-key.pem" ]] || fail "Expected ephemeral key fallback"
+' _ "$h9_ephem_deploy" "$h9_rt_ephem"
+[[ -s "$h9_rt_ephem/tls/private-key.pem" && -s "$h9_rt_ephem/tls/certificate.pem" ]] || fail "Sandbox failed to generate ephemeral TLS keypair fallback"
+openssl x509 -in "$h9_rt_ephem/tls/certificate.pem" -noout -subject | grep -Fq 'prod.example.invalid' || fail "Ephemeral sandbox cert missing expected CN"
+
+# Verify compose.sandbox.yaml mounts sandbox_tls_private_key ONLY in gateway (never oscar/postgres)
+python3 - "$repo_root/dist/release/compose.sandbox.yaml" <<'PY'
+import pathlib, re, sys
+txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+oscar_block = txt.split("\n  oscar:\n", 1)[1].split("\n  postgres:\n", 1)[0]
+pg_block = txt.split("\n  postgres:\n", 1)[1].split("\nnetworks:\n", 1)[0]
+assert "sandbox_tls_private_key" not in oscar_block, "sandbox_tls_private_key must not mount into sandbox oscar container"
+assert "sandbox_tls_private_key" not in pg_block, "sandbox_tls_private_key must not mount into sandbox postgres container"
+assert "OSCAR_SANDBOX_TLS_CERT_FILE" in txt and "OSCAR_SANDBOX_TLS_KEY_FILE" in txt, "compose.sandbox.yaml missing host-TLS read-only secret override"
+PY
+pass "oscar-sandbox.sh never copies production server.key, mounts host TLS read-only in Nginx gateway only, and falls back to ephemeral TLS"
 
 # 3b. PowerShell C-6 & H-9 checks across all hardened .ps1 scripts
 python3 - "$repo_root" <<'PY'
@@ -478,7 +511,7 @@ assert "X-Content-Type-Options nosniff" in conf, "nosniff missing"
 assert "Referrer-Policy no-referrer" in conf, "Referrer-Policy missing"
 assert "map $uri $oscar_content_security_policy" in conf, "Viewer-scoped CSP map missing"
 assert "add_header Content-Security-Policy $oscar_content_security_policy always;" in conf, "CSP add_header missing"
-# Verify 2g body limit appears ONLY in the 5 upload location blocks
+# Verify 2g body limit appears ONLY in the 5 upload location blocks, and /sensorhub/admin is capped at 256m for EML JAR/CSV uploads
 locs_with_2g = re.findall(r"location\s+\^~\s+([^\s{]+)\s*\{[^}]*client_max_body_size\s+2g;", conf, re.S)
 expected = {
     "/sensorhub/buckets/videos/",
@@ -489,6 +522,8 @@ expected = {
 }
 assert set(locs_with_2g) == expected, f"Unexpected 2g locations: {locs_with_2g}"
 assert conf.count("client_max_body_size 2g;") == len(expected), "2g body limit leaked outside upload routes"
+locs_with_256m = re.findall(r"location\s+\^~\s+([^\s{]+)\s*\{[^}]*client_max_body_size\s+256m;", conf, re.S)
+assert set(locs_with_256m) == {"/sensorhub/admin"}, f"Unexpected 256m locations: {locs_with_256m}"
 PY
 
 if command -v docker >/dev/null 2>&1 && docker image inspect nginx/nginx-unprivileged:1.30.8-alpine >/dev/null 2>&1; then

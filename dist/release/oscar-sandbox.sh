@@ -357,14 +357,34 @@ write_bridge_status() {
     fi
 }
 
+resolve_sandbox_tls_files() {
+    # Mount the deployment's trusted TLS cert/key read-only directly into the
+    # unprivileged Nginx sandbox gateway (NEVER copying tls/server.key into the
+    # disposable runtime dir and NEVER exposing it to sandbox-oscar/postgres).
+    # Because operational :443 sends HSTS for the host, an untrusted self-signed
+    # cert on :8444 is hard-blocked by Chrome/Edge/Safari with no bypass.
+    # Fall back to the ephemeral keypair only when no host deployment TLS exists.
+    if [[ -f "$script_dir/tls/server.crt" && ! -L "$script_dir/tls/server.crt" && -s "$script_dir/tls/server.crt" &&
+          -f "$script_dir/tls/server.key" && ! -L "$script_dir/tls/server.key" && -s "$script_dir/tls/server.key" ]]; then
+        sandbox_tls_cert_file="$script_dir/tls/server.crt"
+        sandbox_tls_key_file="$script_dir/tls/server.key"
+    else
+        sandbox_tls_cert_file="$runtime_dir/tls/certificate.pem"
+        sandbox_tls_key_file="$runtime_dir/tls/private-key.pem"
+    fi
+}
+
 sandbox_compose() {
-    local ver tz oct_domain="" oct_sandbox_url=""
+    local ver tz oct_domain="" oct_sandbox_url="" sandbox_tls_cert_file="" sandbox_tls_key_file=""
     ver=$(oscar_version)
     tz=$(env_value OSCAR_TIMEZONE 'UTC')
     resolve_remote_sandbox_info
+    resolve_sandbox_tls_files
     OSCAR_VERSION="$ver" \
     OSCAR_TIMEZONE="$tz" \
     OSCAR_SANDBOX_RUNTIME_DIR="$runtime_dir" \
+    OSCAR_SANDBOX_TLS_CERT_FILE="$sandbox_tls_cert_file" \
+    OSCAR_SANDBOX_TLS_KEY_FILE="$sandbox_tls_key_file" \
     OSCAR_WEBAUTHN_RP_ID="${OSCAR_WEBAUTHN_RP_ID:-$oct_domain}" \
     docker compose --project-name "$sandbox_project" --project-directory "$script_dir" \
         --file "$script_dir/compose.sandbox.yaml" "$@"
@@ -507,8 +527,15 @@ prepare_sandbox_secrets_and_tls() {
     fi
     chmod 0444 "$runtime_dir/secrets/oscar-admin-password.txt" "$runtime_dir/secrets/oscar-db-password.txt" "$runtime_dir/secrets/postgres-bootstrap-password.txt"
 
-    # H-9: Always generate a fresh ephemeral self-signed TLS keypair for the
-    # disposable Training Sandbox; NEVER copy production tls/server.key into it.
+    # H-9: NEVER copy production tls/server.key into the disposable runtime dir.
+    # When operational tls/server.crt + tls/server.key exist, sandbox_compose()
+    # mounts them read-only directly into the unprivileged Nginx gateway container
+    # so browsers trust :8444 under the portal's HSTS policy without duplicating
+    # key material. Only generate an ephemeral self-signed fallback when absent.
+    if [[ -f "$script_dir/tls/server.crt" && ! -L "$script_dir/tls/server.crt" && -s "$script_dir/tls/server.crt" &&
+          -f "$script_dir/tls/server.key" && ! -L "$script_dir/tls/server.key" && -s "$script_dir/tls/server.key" ]]; then
+        return 0
+    fi
     local host_cn san_list ver_tls
     host_cn=$(env_value OSCAR_HOSTNAME "$(hostname -f 2>/dev/null || hostname || echo localhost)")
     host_cn=$(printf '%s' "$host_cn" | tr -cd 'A-Za-z0-9._:-')

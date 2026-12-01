@@ -4932,4 +4932,69 @@ grep -Fq 'keepalive 128;' "$repo_root/dist/release/docker/gateway/default.conf" 
     fi
 )
 
+# Regression checks for PRs #117 and #119 hardening:
+# 1) oscar.sh parse_menu_command accepts trailing whitespace and empty input cleanly
+bash -Eeuo pipefail -c '
+    eval "$(sed -n "/^parse_menu_command()/,/^}/p" "$1")"
+    parse_menu_command "status   "
+    [[ ${#menu_args[@]} -eq 1 && ${menu_args[0]} == "status" ]]
+    parse_menu_command "   "
+    [[ ${#menu_args[@]} -eq 0 ]]
+    parse_menu_command ""
+    [[ ${#menu_args[@]} -eq 0 ]]
+' _ "$repo_root/dist/release/oscar.sh"
+
+# 2) oscar-firstboot-wizard.sh has no top-level local declarations and resolves tunnel.env under set -u
+if grep -Eq '^[[:space:]]*local[[:space:]]+-a[[:space:]]+init_args=' "$repo_root/dist/release/ubuntu/oscar-firstboot-wizard.sh"; then
+    printf 'oscar-firstboot-wizard.sh still has top-level local -a init_args.\n' >&2
+    exit 1
+fi
+fb_bench_dir="$test_root/firstboot-bench"
+mkdir -p "$fb_bench_dir/release" "$fb_bench_dir/custom-storage/remote-access"
+printf 'OSCAR_ARCHIVE_DIR=%s/custom-storage/archive\n' "$fb_bench_dir" >"$fb_bench_dir/release/.env"
+printf 'TUNNEL_ENABLED=true\n' >"$fb_bench_dir/custom-storage/remote-access/tunnel.env"
+bash -Eeuo pipefail -c '
+    release_dir=$1
+    eval "$(sed -n "/^disable_restored_tunnel_for_bench()/,/^}/p" "$2")"
+    disable_restored_tunnel_for_bench
+' _ "$fb_bench_dir/release" "$repo_root/dist/release/ubuntu/oscar-firstboot-wizard.sh"
+grep -Fxq 'TUNNEL_ENABLED=false' "$fb_bench_dir/custom-storage/remote-access/tunnel.env" || {
+    printf 'disable_restored_tunnel_for_bench did not disable TUNNEL_ENABLED in archive-adjacent tunnel.env.\n' >&2
+    exit 1
+}
+
+# 3) oscar-usb-backup.sh cmd_sync EXIT cleanup uses script-level globals so Bash 5.x set -e
+#    failures clean up pg_stage_vol and resume quiesced services.
+grep -Fq '_usb_sync_pg_stage_vol=' "$repo_root/dist/release/oscar-usb-backup.sh" &&
+! grep -Eq '^[[:space:]]*local[[:space:]].*pg_stage_vol' "$repo_root/dist/release/oscar-usb-backup.sh" || {
+    printf 'oscar-usb-backup.sh cmd_sync EXIT-trap state must not be function-local.\n' >&2
+    exit 1
+}
+usb_trap_log="$test_root/usb-trap.log"
+: >"$usb_trap_log"
+bash -Eeuo pipefail -c '
+    log=$1
+    usb_script=$2
+    docker() { printf "docker:%s\n" "$*" >>"$log"; }
+    compose() { printf "compose:%s\n" "$*" >>"$log"; }
+    f() {
+        _usb_sync_resume_gateway=true
+        _usb_sync_resume_oscar=true
+        _usb_sync_pg_stage_vol="oscar_usb_pgstage_deadbeef"
+        eval "$(sed -n "/^    cleanup_quiesce()/,/^    }/p" "$usb_script")"
+        trap cleanup_quiesce EXIT
+        false
+    }
+    f
+' _ "$usb_trap_log" "$repo_root/dist/release/oscar-usb-backup.sh" && {
+    printf 'Expected simulated cmd_sync set -e failure to exit non-zero.\n' >&2
+    exit 1
+} || true
+grep -Fq 'docker:volume rm -f oscar_usb_pgstage_deadbeef' "$usb_trap_log" &&
+grep -Fq 'compose:up --detach --no-build --pull never --wait --wait-timeout 240 oscar gateway' "$usb_trap_log" || {
+    printf 'oscar-usb-backup.sh cleanup_quiesce did not remove staging volume and resume services on set -e failure:\n' >&2
+    cat "$usb_trap_log" >&2
+    exit 1
+}
+
 printf 'OSCAR storage script safety tests passed.\n'

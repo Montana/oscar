@@ -145,6 +145,9 @@ EOF
         input=${input%$'\r'}
         printf '\n'
         if parse_menu_command "$input"; then
+            if ((${#menu_args[@]} == 0)); then
+                continue
+            fi
             set +e
             run_menu_command "${menu_args[@]}"
             result=$?

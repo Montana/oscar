@@ -302,6 +302,22 @@ small 1..12 lane sites.)
 
         if (-not [string]::IsNullOrWhiteSpace($customConfig)) {
             if (-not (Test-Path -LiteralPath $customConfig)) { Fail "Custom config file not found: $customConfig" }
+            # Validate the candidate before it replaces a working live proxy config.
+            $pythonCmd = $null
+            foreach ($cand in @('python3', 'python')) {
+                $cmdObj = Get-Command $cand -ErrorAction SilentlyContinue
+                if ($cmdObj -and $cmdObj.Source -notmatch 'WindowsApps') { $pythonCmd = $cand; break }
+            }
+            if ($pythonCmd) {
+                $prevPyPath = $env:PYTHONPATH
+                try {
+                    $env:PYTHONPATH = Join-Path $ScriptRoot 'docker\rpm-proxy'
+                    & $pythonCmd -m oscar_rpm_proxy --config $customConfig --validate
+                    if ($LASTEXITCODE -ne 0) { Fail "Custom RPM proxy configuration failed validation ($LASTEXITCODE): $customConfig" }
+                } finally {
+                    $env:PYTHONPATH = $prevPyPath
+                }
+            }
             Copy-Item -LiteralPath $customConfig -Destination $configOut -Force
         } else {
             if (-not (Test-Path -LiteralPath $fromCsv)) { Fail "Input lane CSV file not found: $fromCsv" }

@@ -177,6 +177,6 @@ secrets:
   sandbox_postgres_bootstrap_password:
     file: "${OSCAR_SANDBOX_RUNTIME_DIR}/secrets/postgres-bootstrap-password.txt"
   sandbox_tls_certificate:
-    file: "${OSCAR_SANDBOX_RUNTIME_DIR}/tls/certificate.pem"
+    file: "${OSCAR_SANDBOX_TLS_CERT_FILE:-${OSCAR_SANDBOX_RUNTIME_DIR}/tls/certificate.pem}"
   sandbox_tls_private_key:
-    file: "${OSCAR_SANDBOX_RUNTIME_DIR}/tls/private-key.pem"
+    file: "${OSCAR_SANDBOX_TLS_KEY_FILE:-${OSCAR_SANDBOX_RUNTIME_DIR}/tls/private-key.pem}"
